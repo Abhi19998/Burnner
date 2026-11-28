@@ -93,6 +93,112 @@ interface SerialPortLike {
   writable: WritableStream<Uint8Array> | null;
 }
 
+interface NativeUsbDeviceInfo {
+  deviceName: string;
+  vendorId: number;
+  productId: number;
+  manufacturerName?: string;
+  productName?: string;
+  serialNumber?: string;
+  hasPermission?: boolean;
+  interfaceClaimed?: boolean;
+  epOut?: number;
+  epIn?: number;
+}
+
+interface NativeUsbOtgPlugin {
+  listDevices(): Promise<{ devices: NativeUsbDeviceInfo[] }>;
+  connectDevice(options?: { deviceName?: string }): Promise<NativeUsbDeviceInfo>;
+  disconnect(): Promise<{ disconnected: boolean }>;
+  transferOut(options: { dataBase64: string; endpoint?: number }): Promise<{ transferred: number }>;
+  transferIn(options: { length: number; endpoint?: number }): Promise<{ dataBase64: string; length: number }>;
+}
+
+function getNativeUsbOtgPlugin(): NativeUsbOtgPlugin | null {
+  if (typeof window === 'undefined') return null;
+  const cap = (
+    window as unknown as {
+      Capacitor?: { Plugins?: { NativeUsbOtg?: NativeUsbOtgPlugin } };
+    }
+  ).Capacitor;
+  return cap?.Plugins?.NativeUsbOtg ?? null;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary);
+}
+
+function base64ToBytes(b64: string): Uint8Array {
+  const binary = atob(b64);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+  return out;
+}
+
+function createNativeUsbDeviceAdapter(
+  plugin: NativeUsbOtgPlugin,
+  info: NativeUsbDeviceInfo
+): UsbDeviceLike {
+  let isOpened = true;
+  return {
+    vendorId: info.vendorId,
+    productId: info.productId,
+    manufacturerName: info.manufacturerName,
+    productName: info.productName,
+    serialNumber: info.serialNumber,
+    get opened() {
+      return isOpened;
+    },
+    configuration: {
+      interfaces: [
+        {
+          interfaceNumber: 0,
+          claimed: Boolean(info.interfaceClaimed),
+          alternate: {
+            interfaceClass: 0xff,
+            interfaceSubclass: 0,
+            interfaceProtocol: 0,
+            endpoints: [
+              { endpointNumber: info.epOut ?? 2, direction: 'out', type: 'bulk' },
+              { endpointNumber: info.epIn ?? 2, direction: 'in', type: 'bulk' },
+            ],
+          },
+        },
+      ],
+    },
+    async open() {
+      isOpened = true;
+    },
+    async close() {
+      isOpened = false;
+      await plugin.disconnect();
+    },
+    async selectConfiguration() {
+      // Already configured natively by Android UsbManager
+    },
+    async claimInterface() {
+      if (!info.interfaceClaimed) {
+        throw new Error('Native USB interface was not claimed');
+      }
+    },
+    async transferOut(endpointNumber: number, data: BufferSource) {
+      const view =
+        data instanceof ArrayBuffer
+          ? new Uint8Array(data)
+          : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+      await plugin.transferOut({ dataBase64: bytesToBase64(view), endpoint: endpointNumber });
+      return { status: 'ok' };
+    },
+    async transferIn(endpointNumber: number, length: number) {
+      const res = await plugin.transferIn({ length, endpoint: endpointNumber });
+      const bytes = res.dataBase64 ? base64ToBytes(res.dataBase64) : new Uint8Array(0);
+      return { status: 'ok', data: new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength) };
+    },
+  };
+}
+
 // Extra common OTG programmer & USB-UART bridge revisions beyond the core 13 MES Burn VID/PIDs
 const EXTRA_OTG_SIGNATURES: Array<{
   vid: number;
@@ -137,12 +243,17 @@ class HardwareTransportManager {
     const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
     const isIos = /iPhone|iPad|iPod/i.test(ua);
     const isAndroid = /Android/i.test(ua);
+    const hasNativeAndroidUsb = getNativeUsbOtgPlugin() !== null;
+    const isSecureContext = typeof window !== 'undefined' ? window.isSecureContext : false;
+    const origin = typeof window !== 'undefined' ? window.location.origin : '';
     return {
-      hasWebUsb: Boolean(nav.usb),
+      hasWebUsb: Boolean(nav.usb) || hasNativeAndroidUsb,
+      hasNativeAndroidUsb,
       hasWebSerial: Boolean(nav.serial),
       isIos,
       isAndroid,
-      isSecureContext: typeof window !== 'undefined' ? window.isSecureContext : false,
+      isSecureContext,
+      origin,
     };
   }
 
@@ -340,6 +451,28 @@ class HardwareTransportManager {
 
   // Auto-detect any already-authorized USB-OTG device on page load or after plug-in
   public async scanAuthorizedOtgDevices(onLog: LogCallback): Promise<ConnectedDevice | null> {
+    const nativeUsb = getNativeUsbOtgPlugin();
+    if (nativeUsb) {
+      try {
+        const res = await nativeUsb.listDevices();
+        const permitted = (res.devices ?? []).filter((d) => d.hasPermission);
+        if (permitted.length > 0) {
+          const preferred =
+            permitted.find((d) => PROGRAMMERS.some((p) => p.vid === d.vendorId && p.pid === d.productId)) ??
+            permitted.find((d) => EXTRA_OTG_SIGNATURES.some((s) => s.vid === d.vendorId)) ??
+            permitted[0];
+          const connected = await nativeUsb.connectDevice({ deviceName: preferred.deviceName });
+          return await this.initializeOpenedUsbDevice(
+            createNativeUsbDeviceAdapter(nativeUsb, connected),
+            onLog
+          );
+        }
+      } catch {
+        // Ignore auto-scan failures
+      }
+      return null;
+    }
+
     const usb = this.getNavUsb();
     if (!usb) return null;
     try {
@@ -399,10 +532,40 @@ class HardwareTransportManager {
   }
 
   public async connectWebUsb(onLog: LogCallback, strictFiltersOnly = false): Promise<ConnectedDevice> {
+    // 1. Inside installed Android APK: use native Android UsbManager OTG plugin
+    const nativeUsb = getNativeUsbOtgPlugin();
+    if (nativeUsb) {
+      await this.disconnect();
+      onLog('Scanning Android USB-OTG port via native UsbManager...', 'info');
+      const listed = await nativeUsb.listDevices();
+      const attached = listed.devices ?? [];
+      if (attached.length === 0) {
+        throw new Error(
+          'No USB-OTG device detected on phone. Plug your programmer with an OTG adapter and enable OTG in Android settings.'
+        );
+      }
+      const preferred =
+        attached.find((d) => PROGRAMMERS.some((p) => p.vid === d.vendorId && p.pid === d.productId)) ??
+        attached.find((d) => EXTRA_OTG_SIGNATURES.some((s) => s.vid === d.vendorId)) ??
+        attached[0];
+      const opened = await nativeUsb.connectDevice({ deviceName: preferred.deviceName });
+      return await this.initializeOpenedUsbDevice(
+        createNativeUsbDeviceAdapter(nativeUsb, opened),
+        onLog
+      );
+    }
+
+    // 2. Browser WebUSB (Desktop Chrome/Edge or Android Chrome)
     const usb = this.getNavUsb();
     if (!usb) {
+      if (typeof window !== 'undefined' && !window.isSecureContext) {
+        const origin = window.location.origin;
+        throw new Error(
+          `Chrome blocks WebUSB on plain HTTP LAN addresses (${origin}). Open chrome://flags/#unsafely-treat-insecure-origin-as-secure in PC Chrome, enable it, add ${origin}, and relaunch Chrome.`
+        );
+      }
       throw new Error(
-        'USB-OTG WebUSB is not available in this browser. Open this app in Chrome on Android with a USB-OTG cable, or Desktop Chrome/Edge.'
+        'WebUSB is not available in this browser. Use Desktop Chrome/Edge or the MES Burn Android APK.'
       );
     }
 

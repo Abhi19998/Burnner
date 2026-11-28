@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  Check,
   CheckCircle2,
+  Copy,
   Cpu,
   Download,
   FileUp,
@@ -84,6 +86,7 @@ export function QuickBurnView({
   const [chipOpen, setChipOpen] = useState(false);
   const [showBridgeInput, setShowBridgeInput] = useState(false);
   const [bridgeUrl, setBridgeUrl] = useState(() => loadBridgeUrl());
+  const [copiedFlag, setCopiedFlag] = useState<'flag' | 'origin' | null>(null);
 
   const [isBusy, setIsBusy] = useState(false);
   const [progress, setProgress] = useState(0);
@@ -823,13 +826,66 @@ export function QuickBurnView({
                 <Usb className="w-4 h-4 text-teal-400 dark:text-teal-600" />
                 <span>{isBusy ? 'Detecting USB Tool...' : t.detectToolBtn}</span>
               </button>
-              <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
-                {otgCaps.hasWebUsb
-                  ? 'Plug your USB programmer into this device (PC USB or Android USB-OTG) and tap Detect — or turn ON WebConnect to use a PC Chrome USB tool over Wi-Fi.'
-                  : otgCaps.isIos
-                    ? 'iPhone Safari does not allow direct USB-OTG. Turn ON Wi-Fi WebConnect above and open the IP address in PC Chrome to use the PC USB tool.'
-                    : 'WebUSB requires Chrome/Edge. Open the WebConnect IP in PC Chrome or tap "Use PC Bridge".'}
-              </p>
+              {!otgCaps.hasWebUsb && !otgCaps.isSecureContext && otgCaps.origin.startsWith('http://') ? (
+                <div className="rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/80 p-3 text-xs text-amber-950 dark:text-amber-200 space-y-2">
+                  <div className="font-semibold">
+                    Enable PC Chrome USB Access for {otgCaps.origin} (One-Time Setup)
+                  </div>
+                  <p className="text-[11px] leading-relaxed text-amber-900/90 dark:text-amber-200/85">
+                    Chrome hides USB devices on plain <code className="font-mono">http://</code> Wi-Fi IPs until you whitelist this IP once:
+                  </p>
+                  <ol className="list-decimal list-inside space-y-1.5 text-[11px] text-amber-900 dark:text-amber-200/90">
+                    <li>
+                      Paste this in a new PC Chrome tab and set it to <strong>Enabled</strong>:
+                      <div className="mt-1 flex items-center gap-1.5">
+                        <code className="flex-1 px-2 py-1 rounded bg-white/90 dark:bg-slate-900 border border-amber-200 dark:border-amber-800 font-mono text-[10px] truncate select-all">
+                          chrome://flags/#unsafely-treat-insecure-origin-as-secure
+                        </code>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            navigator.clipboard?.writeText('chrome://flags/#unsafely-treat-insecure-origin-as-secure');
+                            setCopiedFlag('flag');
+                            window.setTimeout(() => setCopiedFlag(null), 1800);
+                          }}
+                          className="inline-flex items-center gap-1 h-6 px-2 rounded bg-amber-700 hover:bg-amber-600 text-white text-[10px] font-medium shrink-0 cursor-pointer"
+                        >
+                          {copiedFlag === 'flag' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                          <span>{copiedFlag === 'flag' ? 'Copied' : 'Copy'}</span>
+                        </button>
+                      </div>
+                    </li>
+                    <li>
+                      Paste your phone&apos;s IP origin into the text box below that flag, then click <strong>Relaunch</strong>:
+                      <div className="mt-1 flex items-center gap-1.5">
+                        <code className="flex-1 px-2 py-1 rounded bg-white/90 dark:bg-slate-900 border border-amber-200 dark:border-amber-800 font-mono text-[10px] truncate select-all">
+                          {otgCaps.origin}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            navigator.clipboard?.writeText(otgCaps.origin);
+                            setCopiedFlag('origin');
+                            window.setTimeout(() => setCopiedFlag(null), 1800);
+                          }}
+                          className="inline-flex items-center gap-1 h-6 px-2 rounded bg-amber-700 hover:bg-amber-600 text-white text-[10px] font-medium shrink-0 cursor-pointer"
+                        >
+                          {copiedFlag === 'origin' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                          <span>{copiedFlag === 'origin' ? 'Copied' : 'Copy'}</span>
+                        </button>
+                      </div>
+                    </li>
+                  </ol>
+                </div>
+              ) : (
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                  {otgCaps.hasWebUsb
+                    ? 'Plug your USB programmer into this device (PC USB or Android USB-OTG) and tap Detect — or turn ON WebConnect to use a PC Chrome USB tool over Wi-Fi.'
+                    : otgCaps.isIos
+                      ? 'iPhone Safari does not allow direct USB-OTG. Turn ON Wi-Fi WebConnect above and open the IP address in PC Chrome to use the PC USB tool.'
+                      : 'WebUSB requires Desktop Chrome/Edge or the MES Burn Android APK.'}
+                </p>
+              )}
             </div>
           )}
         </div>

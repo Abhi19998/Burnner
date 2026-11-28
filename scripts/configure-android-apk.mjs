@@ -946,6 +946,310 @@ public class WebConnectPlugin extends Plugin {
 }
 `;
 
+const nativeUsbPluginJava = `package com.mesburn.mobile;
+
+import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.hardware.usb.UsbConstants;
+import android.hardware.usb.UsbDevice;
+import android.hardware.usb.UsbDeviceConnection;
+import android.hardware.usb.UsbEndpoint;
+import android.hardware.usb.UsbInterface;
+import android.hardware.usb.UsbManager;
+import android.os.Build;
+import android.util.Base64;
+
+import androidx.core.content.ContextCompat;
+
+import com.getcapacitor.JSArray;
+import com.getcapacitor.JSObject;
+import com.getcapacitor.Plugin;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.CapacitorPlugin;
+
+import java.util.HashMap;
+
+@CapacitorPlugin(name = "NativeUsbOtg")
+public class NativeUsbPlugin extends Plugin {
+    private static final String ACTION_USB_PERMISSION = "com.mesburn.mobile.USB_PERMISSION";
+
+    private UsbDevice activeDevice;
+    private UsbDeviceConnection activeConnection;
+    private UsbInterface activeInterface;
+    private UsbEndpoint bulkOut;
+    private UsbEndpoint bulkIn;
+    private BroadcastReceiver pendingReceiver;
+
+    private UsbManager getUsbManager() {
+        return (UsbManager) getContext().getSystemService(Context.USB_SERVICE);
+    }
+
+    private synchronized void closeActive() {
+        if (activeConnection != null) {
+            try {
+                if (activeInterface != null) {
+                    activeConnection.releaseInterface(activeInterface);
+                }
+            } catch (Exception ignored) {
+            }
+            try {
+                activeConnection.close();
+            } catch (Exception ignored) {
+            }
+        }
+        activeConnection = null;
+        activeInterface = null;
+        activeDevice = null;
+        bulkOut = null;
+        bulkIn = null;
+    }
+
+    @PluginMethod
+    public void listDevices(PluginCall call) {
+        UsbManager manager = getUsbManager();
+        JSArray list = new JSArray();
+        if (manager != null) {
+            HashMap<String, UsbDevice> map = manager.getDeviceList();
+            for (UsbDevice dev : map.values()) {
+                JSObject item = new JSObject();
+                item.put("deviceName", dev.getDeviceName());
+                item.put("vendorId", dev.getVendorId());
+                item.put("productId", dev.getProductId());
+                item.put("manufacturerName", dev.getManufacturerName() != null ? dev.getManufacturerName() : "");
+                item.put("productName", dev.getProductName() != null ? dev.getProductName() : "");
+                boolean hasPerm = manager.hasPermission(dev);
+                item.put("hasPermission", hasPerm);
+                if (hasPerm) {
+                    try {
+                        item.put("serialNumber", dev.getSerialNumber() != null ? dev.getSerialNumber() : "");
+                    } catch (SecurityException ignored) {
+                    }
+                }
+                list.put(item);
+            }
+        }
+        JSObject ret = new JSObject();
+        ret.put("devices", list);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void connectDevice(PluginCall call) {
+        UsbManager manager = getUsbManager();
+        if (manager == null) {
+            call.reject("Android USB Host service is unavailable on this device.");
+            return;
+        }
+        HashMap<String, UsbDevice> devices = manager.getDeviceList();
+        if (devices == null || devices.isEmpty()) {
+            call.reject("No USB-OTG device attached. Check your OTG cable and enable OTG in Android settings.");
+            return;
+        }
+
+        String requestedName = call.getString("deviceName", "");
+        UsbDevice target = (requestedName != null && !requestedName.isEmpty())
+            ? devices.get(requestedName)
+            : null;
+        if (target == null) {
+            target = devices.values().iterator().next();
+        }
+
+        if (manager.hasPermission(target)) {
+            openAndResolve(manager, target, call);
+            return;
+        }
+
+        final UsbDevice deviceToOpen = target;
+        Context ctx = getContext();
+
+        unregisterPendingReceiver();
+
+        BroadcastReceiver receiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                if (!ACTION_USB_PERMISSION.equals(intent.getAction())) return;
+                unregisterPendingReceiver();
+                boolean granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false);
+                if (granted) {
+                    openAndResolve(manager, deviceToOpen, call);
+                } else {
+                    call.reject("USB-OTG permission was denied by user.");
+                }
+            }
+        };
+        pendingReceiver = receiver;
+
+        IntentFilter filter = new IntentFilter(ACTION_USB_PERMISSION);
+        ContextCompat.registerReceiver(ctx, receiver, filter, ContextCompat.RECEIVER_EXPORTED);
+
+        Intent permIntent = new Intent(ACTION_USB_PERMISSION);
+        permIntent.setPackage(ctx.getPackageName());
+        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            piFlags |= PendingIntent.FLAG_MUTABLE;
+        }
+        PendingIntent pi = PendingIntent.getBroadcast(ctx, 0, permIntent, piFlags);
+        manager.requestPermission(deviceToOpen, pi);
+    }
+
+    private void unregisterPendingReceiver() {
+        if (pendingReceiver != null) {
+            try {
+                getContext().unregisterReceiver(pendingReceiver);
+            } catch (Exception ignored) {
+            }
+            pendingReceiver = null;
+        }
+    }
+
+    private synchronized void openAndResolve(UsbManager manager, UsbDevice dev, PluginCall call) {
+        closeActive();
+        UsbDeviceConnection conn = manager.openDevice(dev);
+        if (conn == null) {
+            call.reject("Failed to open Android USB-OTG device.");
+            return;
+        }
+
+        UsbInterface chosenIface = null;
+        UsbEndpoint chosenOut = null;
+        UsbEndpoint chosenIn = null;
+
+        // Prefer Vendor-Specific (0xFF) interface with bulk endpoints first
+        int bestScore = -1;
+        for (int i = 0; i < dev.getInterfaceCount(); i++) {
+            UsbInterface iface = dev.getInterface(i);
+            UsbEndpoint outEp = null;
+            UsbEndpoint inEp = null;
+            for (int e = 0; e < iface.getEndpointCount(); e++) {
+                UsbEndpoint ep = iface.getEndpoint(e);
+                if (ep.getType() == UsbConstants.USB_ENDPOINT_XFER_BULK) {
+                    if (ep.getDirection() == UsbConstants.USB_DIR_OUT && outEp == null) outEp = ep;
+                    if (ep.getDirection() == UsbConstants.USB_DIR_IN && inEp == null) inEp = ep;
+                }
+            }
+            int score = (iface.getInterfaceClass() == UsbConstants.USB_CLASS_VENDOR_SPEC ? 4 : 0)
+                + (outEp != null && inEp != null ? 2 : 0);
+            if (score > bestScore) {
+                bestScore = score;
+                chosenIface = iface;
+                chosenOut = outEp;
+                chosenIn = inEp;
+            }
+        }
+
+        boolean claimed = false;
+        if (chosenIface != null) {
+            claimed = conn.claimInterface(chosenIface, true);
+        }
+
+        activeDevice = dev;
+        activeConnection = conn;
+        activeInterface = claimed ? chosenIface : null;
+        bulkOut = chosenOut;
+        bulkIn = chosenIn;
+
+        JSObject ret = new JSObject();
+        ret.put("deviceName", dev.getDeviceName());
+        ret.put("vendorId", dev.getVendorId());
+        ret.put("productId", dev.getProductId());
+        ret.put("manufacturerName", dev.getManufacturerName() != null ? dev.getManufacturerName() : "");
+        ret.put("productName", dev.getProductName() != null ? dev.getProductName() : "");
+        try {
+            ret.put("serialNumber", dev.getSerialNumber() != null ? dev.getSerialNumber() : "");
+        } catch (SecurityException ignored) {
+        }
+        ret.put("hasPermission", true);
+        ret.put("interfaceClaimed", claimed);
+        if (chosenOut != null) ret.put("epOut", chosenOut.getEndpointNumber());
+        if (chosenIn != null) ret.put("epIn", chosenIn.getEndpointNumber());
+        call.resolve(ret);
+    }
+
+    private UsbEndpoint findEndpoint(int requestedNum, int direction) {
+        if (activeInterface != null && requestedNum > 0) {
+            for (int e = 0; e < activeInterface.getEndpointCount(); e++) {
+                UsbEndpoint ep = activeInterface.getEndpoint(e);
+                if (ep.getDirection() == direction && ep.getEndpointNumber() == requestedNum) {
+                    return ep;
+                }
+            }
+        }
+        return direction == UsbConstants.USB_DIR_OUT ? bulkOut : bulkIn;
+    }
+
+    @PluginMethod
+    public synchronized void transferOut(PluginCall call) {
+        if (activeConnection == null) {
+            call.reject("No active USB-OTG connection.");
+            return;
+        }
+        String b64 = call.getString("dataBase64", "");
+        int epNum = call.getInt("endpoint", 0);
+        UsbEndpoint ep = findEndpoint(epNum, UsbConstants.USB_DIR_OUT);
+        if (ep == null) {
+            call.reject("No USB bulk OUT endpoint available.");
+            return;
+        }
+        byte[] data = Base64.decode(b64, Base64.DEFAULT);
+        int res = activeConnection.bulkTransfer(ep, data, data.length, 2500);
+        if (res < 0) {
+            call.reject("USB bulk transferOut failed (code " + res + ").");
+            return;
+        }
+        JSObject ret = new JSObject();
+        ret.put("transferred", res);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public synchronized void transferIn(PluginCall call) {
+        if (activeConnection == null) {
+            call.reject("No active USB-OTG connection.");
+            return;
+        }
+        int length = call.getInt("length", 32);
+        int epNum = call.getInt("endpoint", 0);
+        UsbEndpoint ep = findEndpoint(epNum, UsbConstants.USB_DIR_IN);
+        if (ep == null) {
+            call.reject("No USB bulk IN endpoint available.");
+            return;
+        }
+        byte[] buf = new byte[Math.max(1, Math.min(length, 4096))];
+        int res = activeConnection.bulkTransfer(ep, buf, buf.length, 2500);
+        if (res < 0) {
+            call.reject("USB bulk transferIn failed (code " + res + ").");
+            return;
+        }
+        byte[] trimmed = new byte[res];
+        System.arraycopy(buf, 0, trimmed, 0, res);
+        JSObject ret = new JSObject();
+        ret.put("dataBase64", Base64.encodeToString(trimmed, Base64.NO_WRAP));
+        ret.put("length", res);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void disconnect(PluginCall call) {
+        unregisterPendingReceiver();
+        closeActive();
+        JSObject ret = new JSObject();
+        ret.put("disconnected", true);
+        call.resolve(ret);
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        unregisterPendingReceiver();
+        closeActive();
+        super.handleOnDestroy();
+    }
+}
+`;
+
 const mainActivityJava = `package com.mesburn.mobile;
 
 import android.graphics.Color;
@@ -965,6 +1269,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(WebConnectPlugin.class);
+        registerPlugin(NativeUsbPlugin.class);
         super.onCreate(savedInstanceState);
 
         // Ensure app never runs fullscreen or overlaps the phone status bar / navigation bar
@@ -1003,8 +1308,9 @@ public class MainActivity extends BridgeActivity {
 
 fs.writeFileSync(path.join(javaPkgDir, 'WebConnectHttpServer.java'), webConnectHttpServerJava, 'utf8');
 fs.writeFileSync(path.join(javaPkgDir, 'WebConnectPlugin.java'), webConnectPluginJava, 'utf8');
+fs.writeFileSync(path.join(javaPkgDir, 'NativeUsbPlugin.java'), nativeUsbPluginJava, 'utf8');
 fs.writeFileSync(path.join(javaPkgDir, 'MainActivity.java'), mainActivityJava, 'utf8');
-console.log('[APK Config] Installed native Android WebConnect HTTP/WS server + MainActivity status bar insets.');
+console.log('[APK Config] Installed native Android WebConnect HTTP/WS server + NativeUsbPlugin + MainActivity status bar insets.');
 
 // 4. Copy MES Burn PNG icons into Android mipmap launcher folders
 const icon512 = path.join(rootDir, 'public', 'pwa-512x512.png');
