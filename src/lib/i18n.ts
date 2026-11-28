@@ -4,9 +4,12 @@ export interface Translations {
   appName: string;
   navQuickBurn: string;
   navWorkbench: string;
+  navDecrypt: string;
   navMerger: string;
   navCompat: string;
   navRecords: string;
+  decryptTitle: string;
+  decryptSubtitle: string;
   quickTitle: string;
   quickSubtitle: string;
   openAdvanced: string;
@@ -66,9 +69,12 @@ export const I18N: Record<AppLang, Translations> = {
     appName: 'MES Burn',
     navQuickBurn: 'Quick Burn',
     navWorkbench: 'Advanced',
+    navDecrypt: 'Decrypt',
     navMerger: 'Mecmerge',
     navCompat: 'Devices',
     navRecords: 'Records',
+    decryptTitle: 'File Decryptor',
+    decryptSubtitle: 'Decrypt .MEG / .MEC or any encrypted file (DES, 3DES, AES, XOR, Base64) offline and save as .HEX, .S19, .XML, .BIN, or .TXT.',
     quickTitle: 'Quick IC Burner',
     quickSubtitle: 'Detect OTG or PC USB tool, pick target IC, upload software file, then Read or Burn.',
     openAdvanced: 'Advanced Tools →',
@@ -126,9 +132,12 @@ export const I18N: Record<AppLang, Translations> = {
     appName: 'MES Burn',
     navQuickBurn: '快速烧录',
     navWorkbench: '高级模式',
+    navDecrypt: '文件解密',
     navMerger: '文件合成',
     navCompat: '设备兼容',
     navRecords: '烧录记录',
+    decryptTitle: '通用文件解密工具',
+    decryptSubtitle: '离线解密 .MEG / .MEC 或任意加密文件（支持 DES、3DES、AES、XOR、Base64），并保存为 .HEX / .S19 / .XML / .BIN / .TXT。',
     quickTitle: '快速 IC 烧录',
     quickSubtitle: 'OTG 或电脑 USB 检测烧录器、选择芯片、上传程序文件，一键读取或烧录。',
     openAdvanced: '高级工具 →',

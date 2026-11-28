@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Cpu, History, Layers, Moon, Smartphone, Sun, Wifi, Zap } from 'lucide-react';
+import { Cpu, History, Layers, Moon, Smartphone, Sun, Unlock, Wifi, Zap } from 'lucide-react';
 import { ALL_CHIPS } from './data/chips';
 import { CompatibilityView } from './components/CompatibilityView';
+import { DecryptView } from './components/DecryptView';
 import { MecMergerView } from './components/MecMergerView';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { QuickBurnView } from './components/QuickBurnView';
@@ -45,7 +46,7 @@ import {
   type WebConnectStatus,
 } from './lib/webConnect';
 
-type ActiveTab = 'quick' | 'workbench' | 'merger' | 'compat' | 'records';
+type ActiveTab = 'quick' | 'workbench' | 'decrypt' | 'merger' | 'compat' | 'records';
 
 function toToolSnapshot(dev: ConnectedDevice | null): RemoteToolSnapshot | null {
   if (!dev) return null;
@@ -438,6 +439,7 @@ function AppShell() {
   const navItems: Array<{ id: ActiveTab; label: string; mobileLabel: string; icon: typeof Cpu }> = [
     { id: 'quick', label: t.navQuickBurn, mobileLabel: lang === 'zh' ? '烧录' : 'Burn', icon: Zap },
     { id: 'workbench', label: t.navWorkbench, mobileLabel: lang === 'zh' ? '高级' : 'Pro', icon: Cpu },
+    { id: 'decrypt', label: t.navDecrypt, mobileLabel: lang === 'zh' ? '解密' : 'Decrypt', icon: Unlock },
     { id: 'merger', label: t.navMerger, mobileLabel: lang === 'zh' ? '合成' : 'Merge', icon: Layers },
     { id: 'compat', label: t.navCompat, mobileLabel: lang === 'zh' ? '设备' : 'Setup', icon: Smartphone },
     { id: 'records', label: t.navRecords, mobileLabel: lang === 'zh' ? '记录' : 'Log', icon: History },
@@ -574,6 +576,17 @@ function AppShell() {
             onOpenCompat={() => setActiveTab('compat')}
           />
         )}
+        {activeTab === 'decrypt' && (
+          <DecryptView
+            t={t}
+            selectedChipId={selectedChipId}
+            onSendToBurn={(fw, chipId) => {
+              if (chipId) handleSelectChipId(chipId);
+              setFirmware(fw);
+              setActiveTab('quick');
+            }}
+          />
+        )}
         {activeTab === 'merger' && (
           <MecMergerView t={t} onRecordAdded={() => setRecordsTick((n) => n + 1)} />
         )}
@@ -594,7 +607,7 @@ function AppShell() {
         aria-label="Mobile navigation"
         className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 pb-safe"
       >
-        <div className="grid grid-cols-5 h-14">
+        <div className="grid grid-cols-6 h-14">
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
@@ -603,7 +616,7 @@ function AppShell() {
                 key={item.id}
                 type="button"
                 onClick={() => setActiveTab(item.id)}
-                className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                className={`flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
                   active
                     ? 'text-teal-700 dark:text-teal-400'
                     : 'text-slate-500 dark:text-slate-400'

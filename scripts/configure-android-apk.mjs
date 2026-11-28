@@ -929,6 +929,14 @@ public class WebConnectHttpServer {
 
 const webConnectPluginJava = `package com.mesburn.mobile;
 
+import android.content.ContentResolver;
+import android.content.ContentValues;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Environment;
+import android.provider.MediaStore;
+import android.util.Base64;
+
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
@@ -936,6 +944,9 @@ import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.OutputStream;
 import java.util.List;
 
 @CapacitorPlugin(name = "WebConnectServer")
@@ -992,6 +1003,56 @@ public class WebConnectPlugin extends Plugin {
     @PluginMethod
     public void getInfo(PluginCall call) {
         call.resolve(buildInfoObject(sharedServer));
+    }
+
+    @PluginMethod
+    public void saveFile(PluginCall call) {
+        String rawName = call.getString("fileName", "decrypted.bin");
+        String b64 = call.getString("dataBase64", "");
+        String mimeType = call.getString("mimeType", "application/octet-stream");
+        String safeName = (rawName != null ? rawName : "decrypted.bin")
+            .replaceAll("[\\\\\\\\/:*?\\\"<>|]", "_").trim();
+        if (safeName.isEmpty()) safeName = "decrypted.bin";
+
+        try {
+            byte[] data = Base64.decode(b64, Base64.DEFAULT);
+            String savedPath;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ContentResolver resolver = getContext().getContentResolver();
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
+                values.put(MediaStore.Downloads.MIME_TYPE, mimeType != null ? mimeType : "application/octet-stream");
+                values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/MESBurn");
+                Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                if (uri == null) {
+                    call.reject("Failed to create file in Downloads/MESBurn.");
+                    return;
+                }
+                try (OutputStream out = resolver.openOutputStream(uri)) {
+                    if (out == null) {
+                        call.reject("Failed to open output stream for Downloads/MESBurn.");
+                        return;
+                    }
+                    out.write(data);
+                    out.flush();
+                }
+                savedPath = "Downloads/MESBurn/" + safeName;
+            } else {
+                File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "MESBurn");
+                if (!dir.exists()) dir.mkdirs();
+                File target = new File(dir, safeName);
+                try (FileOutputStream fos = new FileOutputStream(target)) {
+                    fos.write(data);
+                    fos.flush();
+                }
+                savedPath = target.getAbsolutePath();
+            }
+            JSObject ret = new JSObject();
+            ret.put("savedPath", savedPath);
+            call.resolve(ret);
+        } catch (Exception e) {
+            call.reject("Failed to save file: " + e.getMessage(), e);
+        }
     }
 }
 `;

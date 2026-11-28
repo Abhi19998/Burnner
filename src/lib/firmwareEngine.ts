@@ -1007,3 +1007,429 @@ export function formatHexDump(
   }
   return rows;
 }
+
+export interface DecryptedFileResult {
+  fileName: string;
+  baseName: string;
+  desKey: string;
+  totalLines: number;
+  decryptedLines: string[];
+  failedLines: number;
+  payloadFormat: 'HEX' | 'S19' | 'XML' | 'BIN' | 'TEXT';
+  payloadExtension: '.hex' | '.s19' | '.xml' | '.bin' | '.txt';
+  payloadText: string | null;
+  fullDecryptedText: string;
+  binary: Uint8Array;
+  baseAddress: number;
+  sha256: string;
+  parsed: ParsedFirmware | null;
+}
+
+export async function decryptEncryptedFile(
+  file: File,
+  fallbackChip: ChipSpec,
+  desKey: string = DEFAULT_DES_KEY
+): Promise<DecryptedFileResult> {
+  const rawBuffer = new Uint8Array(await file.arrayBuffer());
+  const rawText = new TextDecoder('utf-8').decode(rawBuffer);
+  const encLines = rawText
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+
+  if (encLines.length === 0) {
+    throw new Error(`"${file.name}" is empty.`);
+  }
+
+  const decryptedLines: string[] = [];
+  let failedLines = 0;
+  for (const line of encLines) {
+    try {
+      const dec = desDecryptLine(line, desKey);
+      if (dec.length === 0 && line.length > 0) {
+        failedLines++;
+      } else {
+        decryptedLines.push(dec);
+      }
+    } catch {
+      failedLines++;
+    }
+  }
+
+  if (decryptedLines.length === 0) {
+    throw new Error(
+      `Could not decrypt "${file.name}" with DES key "${desKey}". Verify the 8-character DES key or file format.`
+    );
+  }
+
+  const baseName = file.name.replace(/\.[^.]+$/, '') || 'decrypted_firmware';
+  const ext = ('.' + (file.name.split('.').pop() ?? '')).toLowerCase();
+
+  // Try full MES Burn .MEG/.MEC package parsing when structure matches (4+ lines)
+  let parsed: ParsedFirmware | null = null;
+  if (decryptedLines.length >= 4) {
+    try {
+      const virtualFile =
+        ext === '.meg' || ext === '.mec'
+          ? file
+          : new File([rawBuffer], `${baseName}.meg`, { type: 'text/plain' });
+      parsed = await parseFirmwareFile(virtualFile, fallbackChip, desKey);
+    } catch {
+      parsed = null;
+    }
+  }
+
+  const fullDecryptedText = decryptedLines.join('\n');
+  let payloadText: string | null = null;
+  let payloadFormat: DecryptedFileResult['payloadFormat'] = 'TEXT';
+  let payloadExtension: DecryptedFileResult['payloadExtension'] = '.txt';
+  let binary: Uint8Array = new Uint8Array(0);
+  let baseAddress = 0;
+
+  if (parsed?.xmlText) {
+    payloadText = parsed.xmlText;
+    payloadFormat = 'XML';
+    payloadExtension = '.xml';
+    binary = parsed.binary;
+    baseAddress = parsed.baseAddress;
+  } else if (parsed?.hexText) {
+    payloadText = parsed.hexText;
+    const isS19 = parsed.hexText.split(/\r?\n/).some((l) => /^S[0-9]/.test(l.trim()));
+    payloadFormat = isS19 ? 'S19' : 'HEX';
+    payloadExtension = isS19 ? '.s19' : '.hex';
+    binary = parsed.binary;
+    baseAddress = parsed.baseAddress;
+  } else if (parsed && parsed.binary.length > 0) {
+    payloadFormat = 'BIN';
+    payloadExtension = '.bin';
+    binary = parsed.binary;
+    baseAddress = parsed.baseAddress;
+  } else {
+    payloadText = fullDecryptedText;
+    const hasIntelHex = decryptedLines.some((l) => l.trim().startsWith(':'));
+    const hasSrec = decryptedLines.some((l) => /^S[0-9]/.test(l.trim()));
+    const hasXml = fullDecryptedText.includes('<programData>') || fullDecryptedText.trimStart().startsWith('<?xml');
+    if (hasXml) {
+      payloadFormat = 'XML';
+      payloadExtension = '.xml';
+    } else if (hasIntelHex) {
+      payloadFormat = 'HEX';
+      payloadExtension = '.hex';
+      const hexRes = parseIntelHex(fullDecryptedText);
+      binary = hexRes.bytes.length > 0 ? hexRes.bytes : new TextEncoder().encode(fullDecryptedText);
+      baseAddress = hexRes.baseAddress;
+    } else if (hasSrec) {
+      payloadFormat = 'S19';
+      payloadExtension = '.s19';
+      const srecRes = parseMotorolaSrec(fullDecryptedText);
+      binary = srecRes.bytes.length > 0 ? srecRes.bytes : new TextEncoder().encode(fullDecryptedText);
+      baseAddress = srecRes.baseAddress;
+    } else {
+      payloadFormat = 'TEXT';
+      payloadExtension = '.txt';
+      binary = new TextEncoder().encode(fullDecryptedText);
+    }
+    // Ensure binary is assigned for XML branch
+    if (hasXml) {
+      const progMatch = fullDecryptedText.match(/<programData>([\s\S]*?)<\/programData>/);
+      if (progMatch) {
+        const hexRes = parseIntelHex(progMatch[1]);
+        binary = hexRes.bytes;
+        baseAddress = hexRes.baseAddress;
+      } else {
+        binary = new TextEncoder().encode(fullDecryptedText);
+      }
+    }
+  }
+
+  const sha256 = parsed?.sha256 ?? (await sha256Hex(binary));
+
+  return {
+    fileName: file.name,
+    baseName,
+    desKey,
+    totalLines: encLines.length,
+    decryptedLines,
+    failedLines,
+    payloadFormat,
+    payloadExtension,
+    payloadText,
+    fullDecryptedText,
+    binary,
+    baseAddress,
+    sha256,
+    parsed,
+  };
+}
+
+export type DecryptAlgorithm =
+  | 'MES_DES_LINES'
+  | 'AES_CBC'
+  | 'AES_ECB'
+  | 'DES_CBC_RAW'
+  | 'TRIPLE_DES_CBC'
+  | 'XOR_KEY'
+  | 'BASE64_DECODE';
+
+export type DecryptKeyFormat = 'utf8' | 'hex' | 'passphrase';
+export type DecryptPadding = 'pkcs7' | 'nopadding' | 'zeropadding';
+
+export interface DecryptAnyOptions {
+  algorithm: DecryptAlgorithm;
+  key: string;
+  keyFormat: DecryptKeyFormat;
+  iv?: string;
+  padding?: DecryptPadding;
+  inputIsBase64?: 'auto' | 'raw' | 'base64';
+  fallbackChip: ChipSpec;
+}
+
+function uint8ToWordArray(u8: Uint8Array): CryptoJS.lib.WordArray {
+  const words: number[] = [];
+  for (let i = 0; i < u8.length; i += 4) {
+    words.push(
+      ((u8[i] ?? 0) << 24) |
+        ((u8[i + 1] ?? 0) << 16) |
+        ((u8[i + 2] ?? 0) << 8) |
+        (u8[i + 3] ?? 0)
+    );
+  }
+  return CryptoJS.lib.WordArray.create(words, u8.length);
+}
+
+function wordArrayToUint8(wa: CryptoJS.lib.WordArray): Uint8Array {
+  const len = Math.max(0, wa.sigBytes);
+  const out = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    out[i] = (wa.words[i >>> 2] >>> (24 - (i % 4) * 8)) & 0xff;
+  }
+  return out;
+}
+
+function parseKeyBytes(input: string, format: DecryptKeyFormat): Uint8Array {
+  const trimmed = input.trim();
+  if (format === 'hex') {
+    const clean = trimmed.replace(/0x/gi, '').replace(/[^0-9a-fA-F]/g, '');
+    if (clean.length === 0 || clean.length % 2 !== 0) {
+      throw new Error('Hex key must contain an even number of hex characters (e.g. 01 23 45 67).');
+    }
+    const bytes = new Uint8Array(clean.length / 2);
+    for (let i = 0; i < bytes.length; i++) {
+      bytes[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+    }
+    return bytes;
+  }
+  return new TextEncoder().encode(input);
+}
+
+function looksLikeBase64Text(bytes: Uint8Array): string | null {
+  if (bytes.length === 0) return null;
+  let printable = true;
+  for (let i = 0; i < Math.min(bytes.length, 4096); i++) {
+    const b = bytes[i];
+    const ok =
+      (b >= 0x41 && b <= 0x5a) ||
+      (b >= 0x61 && b <= 0x7a) ||
+      (b >= 0x30 && b <= 0x39) ||
+      b === 0x2b ||
+      b === 0x2f ||
+      b === 0x3d ||
+      b === 0x0a ||
+      b === 0x0d ||
+      b === 0x20 ||
+      b === 0x09;
+    if (!ok) {
+      printable = false;
+      break;
+    }
+  }
+  if (!printable) return null;
+  const cleaned = new TextDecoder('ascii').decode(bytes).replace(/\s+/g, '');
+  if (cleaned.length >= 4 && cleaned.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(cleaned)) {
+    return cleaned;
+  }
+  return null;
+}
+
+function isLikelyUtf8Text(bytes: Uint8Array): boolean {
+  if (bytes.length === 0) return false;
+  const sampleLen = Math.min(bytes.length, 2048);
+  let nonPrintable = 0;
+  for (let i = 0; i < sampleLen; i++) {
+    const b = bytes[i];
+    if (b === 0) return false;
+    if (b < 0x09 || (b > 0x0d && b < 0x20)) {
+      nonPrintable++;
+    }
+  }
+  return nonPrintable / sampleLen < 0.03;
+}
+
+function getCryptoPadding(pad?: DecryptPadding) {
+  if (pad === 'nopadding') return CryptoJS.pad.NoPadding;
+  if (pad === 'zeropadding') return CryptoJS.pad.ZeroPadding;
+  return CryptoJS.pad.Pkcs7;
+}
+
+export async function decryptAnyFile(
+  file: File,
+  options: DecryptAnyOptions
+): Promise<DecryptedFileResult> {
+  if (options.algorithm === 'MES_DES_LINES') {
+    return decryptEncryptedFile(file, options.fallbackChip, options.key || DEFAULT_DES_KEY);
+  }
+
+  const rawBuffer = new Uint8Array(await file.arrayBuffer());
+  if (rawBuffer.length === 0) {
+    throw new Error(`"${file.name}" is empty.`);
+  }
+
+  const baseName = file.name.replace(/\.[^.]+$/, '') || 'decrypted_file';
+  let outputBytes: Uint8Array;
+
+  if (options.algorithm === 'BASE64_DECODE') {
+    const b64 = new TextDecoder('utf-8').decode(rawBuffer).replace(/\s+/g, '');
+    try {
+      const binStr = atob(b64);
+      outputBytes = new Uint8Array(binStr.length);
+      for (let i = 0; i < binStr.length; i++) outputBytes[i] = binStr.charCodeAt(i);
+    } catch {
+      throw new Error('File content is not valid Base64.');
+    }
+  } else if (options.algorithm === 'XOR_KEY') {
+    if (!options.key) {
+      throw new Error('Enter an XOR key (hex bytes or text) to decrypt.');
+    }
+    const keyBytes = parseKeyBytes(options.key, options.keyFormat === 'hex' ? 'hex' : 'utf8');
+    if (keyBytes.length === 0) {
+      throw new Error('XOR key cannot be empty.');
+    }
+    outputBytes = new Uint8Array(rawBuffer.length);
+    for (let i = 0; i < rawBuffer.length; i++) {
+      outputBytes[i] = rawBuffer[i] ^ keyBytes[i % keyBytes.length];
+    }
+  } else {
+    // Symmetric block ciphers via CryptoJS (AES-CBC, AES-ECB, DES-CBC, 3DES-CBC)
+    if (!options.key) {
+      throw new Error('Enter a decryption key or passphrase.');
+    }
+
+    const detectedB64 =
+      options.inputIsBase64 === 'raw'
+        ? null
+        : options.inputIsBase64 === 'base64'
+          ? new TextDecoder('utf-8').decode(rawBuffer).replace(/\s+/g, '')
+          : looksLikeBase64Text(rawBuffer);
+
+    const cipherInput = detectedB64
+      ? detectedB64
+      : CryptoJS.lib.CipherParams.create({ ciphertext: uint8ToWordArray(rawBuffer) });
+
+    const padObj = getCryptoPadding(options.padding);
+    const cipherEngine =
+      options.algorithm === 'AES_CBC' || options.algorithm === 'AES_ECB'
+        ? CryptoJS.AES
+        : options.algorithm === 'TRIPLE_DES_CBC'
+          ? CryptoJS.TripleDES
+          : CryptoJS.DES;
+
+    let decryptedWords: CryptoJS.lib.WordArray;
+
+    if (options.keyFormat === 'passphrase') {
+      // OpenSSL-compatible salted passphrase decryption (works on CryptoJS / OpenSSL `Salted__` files)
+      const passInput =
+        detectedB64 ??
+        CryptoJS.enc.Base64.stringify(uint8ToWordArray(rawBuffer));
+      decryptedWords = cipherEngine.decrypt(passInput, options.key, {
+        mode: options.algorithm === 'AES_ECB' ? CryptoJS.mode.ECB : CryptoJS.mode.CBC,
+        padding: padObj,
+      });
+    } else {
+      const rawKeyBytes = parseKeyBytes(options.key, options.keyFormat);
+      const keyWa = uint8ToWordArray(rawKeyBytes);
+      const ivSize = options.algorithm === 'AES_CBC' || options.algorithm === 'AES_ECB' ? 16 : 8;
+      let ivWa: CryptoJS.lib.WordArray;
+      if (options.iv && options.iv.trim().length > 0) {
+        const ivBytes = parseKeyBytes(options.iv, options.keyFormat);
+        const fixedIv = new Uint8Array(ivSize);
+        fixedIv.set(ivBytes.subarray(0, ivSize));
+        ivWa = uint8ToWordArray(fixedIv);
+      } else if (options.algorithm === 'DES_CBC_RAW') {
+        const fixedIv = new Uint8Array(8);
+        fixedIv.set(rawKeyBytes.subarray(0, 8));
+        ivWa = uint8ToWordArray(fixedIv);
+      } else {
+        ivWa = uint8ToWordArray(new Uint8Array(ivSize));
+      }
+
+      decryptedWords = cipherEngine.decrypt(cipherInput, keyWa, {
+        iv: ivWa,
+        mode: options.algorithm === 'AES_ECB' ? CryptoJS.mode.ECB : CryptoJS.mode.CBC,
+        padding: padObj,
+      });
+    }
+
+    outputBytes = wordArrayToUint8(decryptedWords);
+    if (outputBytes.length === 0) {
+      throw new Error(
+        'Decryption produced 0 bytes. Check the algorithm, key/IV, key format (UTF-8 vs Hex vs Passphrase), or padding.'
+      );
+    }
+  }
+
+  let payloadFormat: DecryptedFileResult['payloadFormat'] = 'BIN';
+  let payloadExtension: DecryptedFileResult['payloadExtension'] = '.bin';
+  let payloadText: string | null = null;
+  let fullDecryptedText = '';
+  let decryptedLines: string[] = [];
+  let baseAddress = 0;
+
+  if (isLikelyUtf8Text(outputBytes)) {
+    const decodedText = new TextDecoder('utf-8', { fatal: false }).decode(outputBytes);
+    fullDecryptedText = decodedText;
+    decryptedLines = decodedText.split(/\r?\n/);
+    const trimmedStart = decodedText.trimStart();
+    if (decodedText.includes('<programData>') || trimmedStart.startsWith('<?xml')) {
+      payloadFormat = 'XML';
+      payloadExtension = '.xml';
+      payloadText = decodedText;
+    } else if (decryptedLines.some((l) => l.trim().startsWith(':'))) {
+      payloadFormat = 'HEX';
+      payloadExtension = '.hex';
+      payloadText = decodedText;
+      const parsedHex = parseIntelHex(decodedText);
+      if (parsedHex.bytes.length > 0) baseAddress = parsedHex.baseAddress;
+    } else if (decryptedLines.some((l) => /^S[0-9]/.test(l.trim()))) {
+      payloadFormat = 'S19';
+      payloadExtension = '.s19';
+      payloadText = decodedText;
+      const parsedSrec = parseMotorolaSrec(decodedText);
+      if (parsedSrec.bytes.length > 0) baseAddress = parsedSrec.baseAddress;
+    } else {
+      payloadFormat = 'TEXT';
+      payloadExtension = '.txt';
+      payloadText = decodedText;
+    }
+  }
+
+  const sha256 = await sha256Hex(outputBytes);
+
+  return {
+    fileName: file.name,
+    baseName,
+    desKey: options.key,
+    totalLines: decryptedLines.length || 1,
+    decryptedLines,
+    failedLines: 0,
+    payloadFormat,
+    payloadExtension,
+    payloadText,
+    fullDecryptedText,
+    binary: outputBytes,
+    baseAddress,
+    sha256,
+    parsed: null,
+  };
+}
+
+
