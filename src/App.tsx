@@ -17,22 +17,23 @@ import {
 import { hardwareTransport, type ConnectedDevice } from './lib/hardwareTransport';
 import { I18N } from './lib/i18n';
 import {
-  generateWebConnectCode,
   loadLanguage,
   loadTheme,
-  loadWebConnectCode,
   loadWebConnectEnabled,
   saveLanguage,
   saveTheme,
-  saveWebConnectCode,
   saveWebConnectEnabled,
   type AppLang,
   type AppTheme,
 } from './lib/storage';
 import {
   base64ToUint8,
+  buildWebConnectUrls,
   fetchWebConnectNetworkInfo,
-  getRoomCodeFromUrl,
+  isNativeAndroidApk,
+  isOpenedViaLanIp,
+  startNativeWebConnectServer,
+  stopNativeWebConnectServer,
   webConnectClient,
   type RemoteExecRequest,
   type RemoteProgressEvent,
@@ -67,18 +68,10 @@ function AppShell() {
   const [readbackBuffer, setReadbackBuffer] = useState<Uint8Array | null>(null);
   const [recordsTick, setRecordsTick] = useState(0);
 
-  // WebConnect state
-  const urlRoomCode = useMemo(() => getRoomCodeFromUrl(), []);
+  // WebConnect state — auto-enabled when opened in PC Chrome via a Wi-Fi LAN IP
   const [webConnectEnabled, setWebConnectEnabled] = useState<boolean>(() => {
-    if (urlRoomCode) return true;
+    if (isOpenedViaLanIp()) return true;
     return loadWebConnectEnabled();
-  });
-  const [roomCode, setRoomCode] = useState<string>(() => {
-    if (urlRoomCode) {
-      saveWebConnectCode(urlRoomCode);
-      return urlRoomCode;
-    }
-    return loadWebConnectCode();
   });
   const [webConnectStatus, setWebConnectStatus] = useState<WebConnectStatus>('off');
   const [webConnectPeers, setWebConnectPeers] = useState<WebConnectPeer[]>([]);
@@ -296,12 +289,21 @@ function AppShell() {
     [notify]
   );
 
-  // Wire WebConnect lifecycle
+  // Wire WebConnect lifecycle (supports both Node Express server & embedded Android APK server)
   useEffect(() => {
     saveWebConnectEnabled(webConnectEnabled);
+    let cancelled = false;
+
     if (!webConnectEnabled) {
       webConnectClient.disconnect();
-      return;
+      if (isNativeAndroidApk()) {
+        void stopNativeWebConnectServer().then(() => {
+          if (!cancelled) refreshNetworkInfo();
+        });
+      }
+      return () => {
+        cancelled = true;
+      };
     }
 
     webConnectClient.setHandlers({
@@ -344,13 +346,30 @@ function AppShell() {
       onRemoteResult: (evt) => setRemoteResultEvent(evt),
     });
 
-    webConnectClient.connect(roomCode, toToolSnapshot(connectedDeviceRef.current));
-    refreshNetworkInfo();
+    const bootWebConnect = async () => {
+      if (isNativeAndroidApk()) {
+        const info = await startNativeWebConnectServer(8080);
+        if (cancelled) return;
+        if (info) {
+          setNetworkInfo(info);
+          webConnectClient.connect(
+            toToolSnapshot(connectedDeviceRef.current),
+            `ws://127.0.0.1:${info.port}/ws/webconnect`
+          );
+          return;
+        }
+      }
+      webConnectClient.connect(toToolSnapshot(connectedDeviceRef.current));
+      refreshNetworkInfo();
+    };
+
+    void bootWebConnect();
 
     return () => {
+      cancelled = true;
       webConnectClient.disconnect();
     };
-  }, [webConnectEnabled, roomCode, handleIncomingRemoteExec, notify, refreshNetworkInfo]);
+  }, [webConnectEnabled, handleIncomingRemoteExec, notify, refreshNetworkInfo]);
 
   // Publish local USB tool changes to WebConnect peers
   useEffect(() => {
@@ -389,6 +408,11 @@ function AppShell() {
     [webConnectPeers, webConnectSelfId]
   );
 
+  const primaryWebConnectUrl = useMemo(() => {
+    const urls = buildWebConnectUrls(networkInfo);
+    return urls.primaryLanUrl ?? urls.remoteOriginUrl;
+  }, [networkInfo]);
+
   const handleToggleLang = () => {
     const next: AppLang = lang === 'en' ? 'zh' : 'en';
     setLang(next);
@@ -397,17 +421,6 @@ function AppShell() {
 
   const handleToggleTheme = () => {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
-  };
-
-  const handleChangeRoomCode = (nextCode: string) => {
-    saveWebConnectCode(nextCode);
-    setRoomCode(nextCode);
-  };
-
-  const handleRegenerateCode = () => {
-    const fresh = generateWebConnectCode();
-    saveWebConnectCode(fresh);
-    setRoomCode(fresh);
   };
 
   const navItems: Array<{ id: ActiveTab; label: string; mobileLabel: string; icon: typeof Cpu }> = [
@@ -424,8 +437,8 @@ function AppShell() {
       <OfflineIndicator message={t.offlineBanner} />
 
       {/* Top Navigation Bar */}
-      <header className="sticky top-0 z-30 h-14 bg-white/95 dark:bg-slate-900/95 backdrop-blur-xs border-b border-slate-200 dark:border-slate-800">
-        <div className="max-w-7xl mx-auto h-full px-3 sm:px-6 flex items-center justify-between gap-2 sm:gap-4">
+      <header className="sticky top-0 z-30 pt-safe bg-white/95 dark:bg-slate-900/95 backdrop-blur-xs border-b border-slate-200 dark:border-slate-800">
+        <div className="max-w-7xl mx-auto h-14 px-3 sm:px-6 flex items-center justify-between gap-2 sm:gap-4">
           {/* Zone 1: Brand Wordmark */}
           <button
             type="button"
@@ -526,7 +539,7 @@ function AppShell() {
             onRecordAdded={() => setRecordsTick((n) => n + 1)}
             onOpenAdvanced={() => setActiveTab('workbench')}
             webConnectEnabled={webConnectEnabled}
-            webConnectRoomCode={roomCode}
+            webConnectUrl={primaryWebConnectUrl}
             webConnectPeersCount={remotePeerCount}
             remoteToolPeer={remoteToolPeer}
             remoteProgressEvent={remoteProgressEvent}
@@ -608,9 +621,6 @@ function AppShell() {
           if (next) refreshNetworkInfo();
         }}
         status={webConnectStatus}
-        roomCode={roomCode}
-        onChangeRoomCode={handleChangeRoomCode}
-        onRegenerateCode={handleRegenerateCode}
         peers={webConnectPeers}
         selfId={webConnectSelfId}
         networkInfo={networkInfo}

@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   Copy,
   Laptop,
@@ -23,9 +24,6 @@ interface WebConnectModalProps {
   enabled: boolean;
   onToggleEnabled: (next: boolean) => void;
   status: WebConnectStatus;
-  roomCode: string;
-  onChangeRoomCode: (code: string) => void;
-  onRegenerateCode: () => void;
   peers: WebConnectPeer[];
   selfId: string | null;
   networkInfo: WebConnectNetworkInfo | null;
@@ -39,9 +37,6 @@ export function WebConnectModal({
   enabled,
   onToggleEnabled,
   status,
-  roomCode,
-  onChangeRoomCode,
-  onRegenerateCode,
   peers,
   selfId,
   networkInfo,
@@ -49,19 +44,16 @@ export function WebConnectModal({
   lang,
 }: WebConnectModalProps) {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const [joinDraft, setJoinDraft] = useState(roomCode);
-
-  useEffect(() => {
-    setJoinDraft(roomCode);
-  }, [roomCode]);
 
   if (!open) return null;
 
   const isZh = lang === 'zh';
-  const urls = buildWebConnectUrls(roomCode, networkInfo);
-  const displayUrl = urls.primaryLanUrl ?? urls.currentOriginUrl;
+  const urls = buildWebConnectUrls(networkInfo);
+  const displayUrl = urls.primaryLanUrl ?? urls.remoteOriginUrl;
   const showSecondaryOrigin =
-    Boolean(urls.primaryLanUrl) && urls.currentOriginUrl !== urls.primaryLanUrl;
+    Boolean(urls.primaryLanUrl) &&
+    Boolean(urls.remoteOriginUrl) &&
+    urls.remoteOriginUrl !== urls.primaryLanUrl;
 
   const copyText = async (value: string, key: string) => {
     try {
@@ -70,15 +62,6 @@ export function WebConnectModal({
       window.setTimeout(() => setCopiedKey(null), 1800);
     } catch {
       // Fallback ignored if clipboard blocked
-    }
-  };
-
-  const handleJoinSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    const clean = joinDraft.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
-    if (clean.length >= 4) {
-      onChangeRoomCode(clean);
-      if (!enabled) onToggleEnabled(true);
     }
   };
 
@@ -115,8 +98,8 @@ export function WebConnectModal({
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
                 {isZh
-                  ? '手机与电脑同一 Wi-Fi 下，电脑浏览器输入 IP 访问 USB 烧录器'
-                  : 'Open the IP address in PC Chrome on the same Wi-Fi to access the PC USB tool'}
+                  ? '手机与电脑同一 Wi-Fi 下，电脑 Chrome 输入 IP 直接连接（无需配对码）'
+                  : 'Enter the Wi-Fi IP in PC Chrome on the same network — auto-connects with no code'}
               </p>
             </div>
           </div>
@@ -136,24 +119,24 @@ export function WebConnectModal({
           <div className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
             <div>
               <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                {isZh ? '启用 WebConnect' : 'WebConnect Mode'}
+                {isZh ? '启用 WebConnect' : 'WebConnect Server'}
               </div>
               <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                 {!enabled
                   ? isZh
-                    ? '关闭状态 — 开启后生成局域网 IP 地址供电脑 Chrome 访问'
-                    : 'Off — Turn ON to expose the IP URL for PC Chrome'
+                    ? '关闭状态 — 开启后启动局域网服务供电脑 Chrome 访问'
+                    : 'Off — Turn ON to start the Wi-Fi server for PC Chrome'
                   : status === 'connected'
                     ? isZh
-                      ? `已在线 · 房间码 ${roomCode} · ${peers.length} 台设备`
-                      : `Active · Session ${roomCode} · ${peers.length} device(s) online`
+                      ? `已在线 · ${peers.length} 台设备已连接`
+                      : `Online · ${peers.length} device(s) connected`
                     : status === 'reconnecting'
                       ? isZh
                         ? '正在重新连接...'
                         : 'Reconnecting to WebConnect server...'
                       : isZh
                         ? '正在启动...'
-                        : 'Connecting...'}
+                        : 'Starting Wi-Fi server...'}
               </div>
             </div>
             <button
@@ -191,28 +174,44 @@ export function WebConnectModal({
                   </button>
                 </div>
 
-                <div className="flex items-center gap-2 p-2.5 rounded-xl bg-slate-900 dark:bg-slate-950 border border-slate-800 text-slate-100">
-                  <code className="flex-1 text-xs sm:text-sm font-mono text-teal-300 break-all select-all px-1">
-                    {displayUrl}
-                  </code>
-                  <button
-                    type="button"
-                    onClick={() => copyText(displayUrl, 'primary')}
-                    className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-teal-600 hover:bg-teal-500 text-white text-xs font-medium shrink-0 cursor-pointer"
-                  >
-                    {copiedKey === 'primary' ? (
-                      <>
-                        <Check className="w-3.5 h-3.5" />
-                        <span>{isZh ? '已复制' : 'Copied'}</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="w-3.5 h-3.5" />
-                        <span>{isZh ? '复制' : 'Copy'}</span>
-                      </>
-                    )}
-                  </button>
-                </div>
+                {displayUrl ? (
+                  <div className="flex items-center gap-2 p-2.5 rounded-xl bg-slate-900 dark:bg-slate-950 border border-slate-800 text-slate-100">
+                    <code className="flex-1 text-sm sm:text-base font-mono font-semibold text-teal-300 break-all select-all px-1">
+                      {displayUrl}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => copyText(displayUrl, 'primary')}
+                      className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-teal-600 hover:bg-teal-500 text-white text-xs font-medium shrink-0 cursor-pointer"
+                    >
+                      {copiedKey === 'primary' ? (
+                        <>
+                          <Check className="w-3.5 h-3.5" />
+                          <span>{isZh ? '已复制' : 'Copied'}</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3.5 h-3.5" />
+                          <span>{isZh ? '复制' : 'Copy'}</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                ) : (
+                  <div className="flex items-start gap-2.5 p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 text-xs text-amber-800 dark:text-amber-300">
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <div>
+                      <div className="font-semibold">
+                        {isZh ? '未检测到局域网 Wi-Fi IP 地址' : 'No Wi-Fi LAN IP detected'}
+                      </div>
+                      <p className="mt-0.5 text-amber-700 dark:text-amber-300/90">
+                        {isZh
+                          ? '请将手机连接到与电脑相同的 Wi-Fi（或开启热点），然后点击右上角“刷新 IP”。'
+                          : 'Connect your phone to the same Wi-Fi network (or enable mobile hotspot), then tap Refresh IP.'}
+                      </p>
+                    </div>
+                  </div>
+                )}
 
                 {/* Additional LAN IPs if multiple adapters exist */}
                 {urls.allLanUrls.length > 1 && (
@@ -235,15 +234,15 @@ export function WebConnectModal({
                   </div>
                 )}
 
-                {showSecondaryOrigin && (
+                {showSecondaryOrigin && urls.remoteOriginUrl && (
                   <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80 text-xs">
                     <span className="text-slate-500 dark:text-slate-400 truncate font-mono">
                       {isZh ? '当前域名链接: ' : 'Direct URL: '}
-                      <span className="text-slate-800 dark:text-slate-200">{urls.currentOriginUrl}</span>
+                      <span className="text-slate-800 dark:text-slate-200">{urls.remoteOriginUrl}</span>
                     </span>
                     <button
                       type="button"
-                      onClick={() => copyText(urls.currentOriginUrl, 'origin')}
+                      onClick={() => copyText(urls.remoteOriginUrl!, 'origin')}
                       className="text-teal-700 dark:text-teal-400 font-medium shrink-0 hover:underline cursor-pointer"
                     >
                       {copiedKey === 'origin' ? (isZh ? '已复制' : 'Copied') : isZh ? '复制' : 'Copy'}
@@ -251,40 +250,6 @@ export function WebConnectModal({
                   </div>
                 )}
               </div>
-
-              {/* Session Code Join / Change */}
-              <form onSubmit={handleJoinSubmit} className="space-y-1.5">
-                <label className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400 block">
-                  {isZh ? '配对码 (可在电脑端手动输入同步)' : 'Session Pairing Code'}
-                </label>
-                <div className="flex gap-2">
-                  <input
-                    type="text"
-                    value={joinDraft}
-                    onChange={(e) =>
-                      setJoinDraft(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8))
-                    }
-                    placeholder="ABC123"
-                    className="flex-1 h-10 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono text-sm tracking-widest text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-500"
-                  />
-                  <button
-                    type="submit"
-                    className="h-10 px-3.5 rounded-lg bg-slate-900 dark:bg-teal-600 hover:bg-slate-800 dark:hover:bg-teal-500 text-white text-xs font-semibold cursor-pointer"
-                  >
-                    {isZh ? '加入' : 'Join'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onRegenerateCode();
-                    }}
-                    className="h-10 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 cursor-pointer"
-                    title={isZh ? '生成新配对码' : 'Generate new code'}
-                  >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </form>
 
               {/* Connected Peers & PC USB Tool Status */}
               <div className="space-y-2">
@@ -323,7 +288,7 @@ export function WebConnectModal({
                   {remotePeers.length === 0 ? (
                     <div className="px-3.5 py-4 text-center text-xs text-slate-500 dark:text-slate-400">
                       {isZh
-                        ? '等待电脑 Chrome 打开上面的 IP 地址加入此会话...'
+                        ? '等待电脑 Chrome 打开上面的 IP 地址自动连接...'
                         : 'Waiting for PC Chrome to open the IP address above...'}
                     </div>
                   ) : (
@@ -369,28 +334,49 @@ export function WebConnectModal({
                 </div>
               </div>
 
-              {/* 3-Step Guide */}
-              <div className="rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700/70 p-3.5 text-xs text-slate-600 dark:text-slate-300 space-y-1.5 leading-relaxed">
+              {/* Quick Guide + PC Chrome HTTP WebUSB tip */}
+              <div className="rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700/70 p-3.5 text-xs text-slate-600 dark:text-slate-300 space-y-2 leading-relaxed">
                 <div className="font-semibold text-slate-800 dark:text-slate-100">
                   {isZh ? '局域网电脑使用步骤:' : 'How Phone ↔ PC Chrome WebConnect works:'}
                 </div>
                 <ol className="list-decimal list-inside space-y-1">
                   <li>
                     {isZh
-                      ? '确保手机与电脑连接到同一个 Wi-Fi 路由器，并保持 WebConnect 开启。'
-                      : 'Connect both your phone and PC to the same Wi-Fi network with WebConnect ON.'}
+                      ? '手机与电脑连接同一个 Wi-Fi，保持本页 WebConnect 开启。'
+                      : 'Connect both your phone and PC to the same Wi-Fi with WebConnect ON.'}
                   </li>
                   <li>
                     {isZh
-                      ? '在电脑 Chrome 浏览器输入上方 IP 地址，打开 MES Burn 网页界面。'
-                      : 'Enter the IP URL above in Chrome on your PC to open the MES Burn web interface.'}
+                      ? '在电脑 Chrome 输入上方 IP 地址，打开即自动联机（无需配对码）。'
+                      : 'Type the IP address above into PC Chrome — it opens and connects automatically.'}
                   </li>
                   <li>
                     {isZh
-                      ? '将 USB 烧录器插到电脑 USB 口并在电脑 Chrome 点击“检测烧录器” — 手机与电脑将实时同步芯片、固件并可执行读取/烧录。'
-                      : 'Plug your USB programmer into the PC and click Detect Tool in PC Chrome — both screens sync IC, firmware, and Read/Burn controls live.'}
+                      ? '将 USB 烧录器插到电脑并在 Chrome 点击“检测烧录器”即可读写烧录。'
+                      : 'Plug your USB programmer into the PC and click Detect Tool in Chrome.'}
                   </li>
                 </ol>
+                {displayUrl && displayUrl.startsWith('http://') && (
+                  <div className="pt-1.5 border-t border-slate-200 dark:border-slate-700 text-[11px] text-slate-500 dark:text-slate-400">
+                    {isZh ? (
+                      <>
+                        提示：如果电脑 Chrome 限制 HTTP 网页访问 USB，请在电脑 Chrome 打开{' '}
+                        <code className="font-mono text-slate-700 dark:text-slate-200">
+                          chrome://flags/#unsafely-treat-insecure-origin-as-secure
+                        </code>{' '}
+                        并填入 <code className="font-mono text-teal-700 dark:text-teal-400">{displayUrl}</code> 后重启 Chrome。
+                      </>
+                    ) : (
+                      <>
+                        PC Chrome USB tip: If Chrome blocks WebUSB on plain HTTP LAN IPs, open{' '}
+                        <code className="font-mono text-slate-700 dark:text-slate-200">
+                          chrome://flags/#unsafely-treat-insecure-origin-as-secure
+                        </code>{' '}
+                        on your PC, add <code className="font-mono text-teal-700 dark:text-teal-400">{displayUrl}</code>, and relaunch Chrome.
+                      </>
+                    )}
+                  </div>
+                )}
               </div>
             </>
           )}

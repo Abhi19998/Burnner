@@ -30,6 +30,8 @@ export interface WebConnectNetworkInfo {
   port: number;
   activeRooms: number;
   hostname?: string;
+  isNativeAndroidServer?: boolean;
+  serverRunning?: boolean;
 }
 
 export interface RemoteExecRequest {
@@ -61,6 +63,50 @@ export interface RemoteResultEvent {
 }
 
 export type WebConnectStatus = 'off' | 'connecting' | 'connected' | 'reconnecting' | 'error';
+
+interface NativeWebConnectPlugin {
+  start(options?: { port?: number }): Promise<{ running: boolean; port: number; lanIps: string[] }>;
+  stop(): Promise<{ running: boolean }>;
+  getInfo(): Promise<{ running: boolean; port: number; lanIps: string[] }>;
+}
+
+function getNativeWebConnectPlugin(): NativeWebConnectPlugin | null {
+  if (typeof window === 'undefined') return null;
+  const cap = (
+    window as unknown as {
+      Capacitor?: {
+        isNativePlatform?: () => boolean;
+        Plugins?: { WebConnectServer?: NativeWebConnectPlugin };
+      };
+    }
+  ).Capacitor;
+  if (cap?.Plugins?.WebConnectServer) {
+    return cap.Plugins.WebConnectServer;
+  }
+  return null;
+}
+
+export function isNativeAndroidApk(): boolean {
+  return getNativeWebConnectPlugin() !== null;
+}
+
+export function isPrivateLanHostname(hostname: string): boolean {
+  return (
+    /^192\.168\.\d{1,3}\.\d{1,3}$/.test(hostname) ||
+    /^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(hostname) ||
+    /^172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}$/.test(hostname)
+  );
+}
+
+export function isLocalhostHostname(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return h === 'localhost' || h === '127.0.0.1' || h === '[::1]' || h === '::1';
+}
+
+export function isOpenedViaLanIp(): boolean {
+  if (typeof window === 'undefined') return false;
+  return isPrivateLanHostname(window.location.hostname);
+}
 
 export function detectLocalDeviceProfile(): { role: 'pc' | 'phone'; label: string } {
   const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
@@ -107,51 +153,119 @@ export function base64ToUint8(b64: string): Uint8Array {
   return out;
 }
 
+export async function startNativeWebConnectServer(
+  port = 8080
+): Promise<WebConnectNetworkInfo | null> {
+  const plugin = getNativeWebConnectPlugin();
+  if (!plugin) return null;
+  try {
+    const res = await plugin.start({ port });
+    return {
+      lanIps: Array.isArray(res.lanIps) ? res.lanIps : [],
+      port: typeof res.port === 'number' ? res.port : port,
+      activeRooms: 1,
+      hostname: 'Android',
+      isNativeAndroidServer: true,
+      serverRunning: Boolean(res.running),
+    };
+  } catch {
+    return {
+      lanIps: [],
+      port,
+      activeRooms: 0,
+      hostname: 'Android',
+      isNativeAndroidServer: true,
+      serverRunning: false,
+    };
+  }
+}
+
+export async function stopNativeWebConnectServer(): Promise<void> {
+  const plugin = getNativeWebConnectPlugin();
+  if (!plugin) return;
+  try {
+    await plugin.stop();
+  } catch {
+    // ignore stop errors
+  }
+}
+
 export async function fetchWebConnectNetworkInfo(): Promise<WebConnectNetworkInfo> {
+  const plugin = getNativeWebConnectPlugin();
+  if (plugin) {
+    try {
+      const res = await plugin.getInfo();
+      return {
+        lanIps: Array.isArray(res.lanIps) ? res.lanIps : [],
+        port: typeof res.port === 'number' ? res.port : 8080,
+        activeRooms: res.running ? 1 : 0,
+        hostname: 'Android',
+        isNativeAndroidServer: true,
+        serverRunning: Boolean(res.running),
+      };
+    } catch {
+      return {
+        lanIps: [],
+        port: 8080,
+        activeRooms: 0,
+        hostname: 'Android',
+        isNativeAndroidServer: true,
+        serverRunning: false,
+      };
+    }
+  }
+
   try {
     const res = await fetch('/api/webconnect/info', { cache: 'no-store' });
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`);
     }
     const data = (await res.json()) as Partial<WebConnectNetworkInfo>;
+    const serverIps = Array.isArray(data.lanIps)
+      ? data.lanIps.filter((x): x is string => typeof x === 'string' && !x.startsWith('169.254.'))
+      : [];
+    const currentHost = typeof window !== 'undefined' ? window.location.hostname : '';
+    if (serverIps.length === 0 && isPrivateLanHostname(currentHost)) {
+      serverIps.push(currentHost);
+    }
     return {
-      lanIps: Array.isArray(data.lanIps) ? data.lanIps.filter((x): x is string => typeof x === 'string') : [],
+      lanIps: serverIps,
       port: typeof data.port === 'number' ? data.port : Number(window.location.port) || 3000,
       activeRooms: typeof data.activeRooms === 'number' ? data.activeRooms : 0,
       hostname: typeof data.hostname === 'string' ? data.hostname : undefined,
+      isNativeAndroidServer: false,
+      serverRunning: true,
     };
   } catch {
+    const currentHost = typeof window !== 'undefined' ? window.location.hostname : '';
     return {
-      lanIps: [],
+      lanIps: isPrivateLanHostname(currentHost) ? [currentHost] : [],
       port: Number(window.location.port) || 3000,
       activeRooms: 0,
+      isNativeAndroidServer: false,
+      serverRunning: false,
     };
   }
 }
 
 export function buildWebConnectUrls(
-  roomCode: string,
   info: WebConnectNetworkInfo | null
-): { primaryLanUrl: string | null; allLanUrls: string[]; currentOriginUrl: string } {
-  const cleanCode = roomCode.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
-  const port = info?.port || Number(window.location.port) || 3000;
-  const allLanUrls = (info?.lanIps ?? []).map((ip) => `http://${ip}:${port}/?wc=${cleanCode}`);
-  const origin = typeof window !== 'undefined' ? window.location.origin : `http://localhost:${port}`;
-  const currentOriginUrl = `${origin}/?wc=${cleanCode}`;
+): {
+  primaryLanUrl: string | null;
+  allLanUrls: string[];
+  remoteOriginUrl: string | null;
+} {
+  const port = info?.port || (typeof window !== 'undefined' ? Number(window.location.port) : 0) || 3000;
+  const allLanUrls = (info?.lanIps ?? []).map((ip) => `http://${ip}:${port}`);
+  let remoteOriginUrl: string | null = null;
+  if (typeof window !== 'undefined' && !isLocalhostHostname(window.location.hostname)) {
+    remoteOriginUrl = window.location.origin;
+  }
   return {
     primaryLanUrl: allLanUrls[0] ?? null,
     allLanUrls,
-    currentOriginUrl,
+    remoteOriginUrl,
   };
-}
-
-export function getRoomCodeFromUrl(): string | null {
-  if (typeof window === 'undefined') return null;
-  const params = new URLSearchParams(window.location.search);
-  const code = params.get('wc');
-  if (!code) return null;
-  const clean = code.toUpperCase().replace(/[^A-Z0-9]/g, '');
-  return /^[A-Z0-9]{4,8}$/.test(clean) ? clean : null;
 }
 
 export interface WebConnectHandlers {
@@ -166,7 +280,7 @@ export interface WebConnectHandlers {
 
 export class WebConnectClient {
   private ws: WebSocket | null = null;
-  private roomCode: string = '';
+  private wsUrlOverride: string | null = null;
   private handlers: WebConnectHandlers = {};
   private shouldReconnect = false;
   private reconnectTimer: number | null = null;
@@ -188,15 +302,10 @@ export class WebConnectClient {
     return this.selfId;
   }
 
-  connect(roomCode: string, initialTool: RemoteToolSnapshot | null = null): void {
-    const clean = roomCode.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
-    if (clean.length < 4) {
-      this.handlers.onStatusChange?.('error', 'Room code must be 4-8 characters');
-      return;
-    }
+  connect(initialTool: RemoteToolSnapshot | null = null, wsUrlOverride: string | null = null): void {
     this.disconnect();
-    this.roomCode = clean;
     this.lastTool = initialTool;
+    this.wsUrlOverride = wsUrlOverride;
     this.shouldReconnect = true;
     this.reconnectAttempts = 0;
     this.openSocket();
@@ -204,6 +313,7 @@ export class WebConnectClient {
 
   disconnect(): void {
     this.shouldReconnect = false;
+    this.wsUrlOverride = null;
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -232,7 +342,7 @@ export class WebConnectClient {
   private openSocket(): void {
     if (!this.shouldReconnect) return;
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${proto}//${window.location.host}/ws/webconnect`;
+    const wsUrl = this.wsUrlOverride || `${proto}//${window.location.host}/ws/webconnect`;
     this.handlers.onStatusChange?.(this.reconnectAttempts > 0 ? 'reconnecting' : 'connecting');
 
     try {
@@ -243,7 +353,7 @@ export class WebConnectClient {
         this.reconnectAttempts = 0;
         this.sendRaw({
           type: 'join',
-          roomCode: this.roomCode,
+          roomCode: 'LAN',
           role: this.deviceProfile.role,
           deviceLabel: this.deviceProfile.label,
           tool: this.lastTool,

@@ -9,7 +9,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
-const ROOM_CODE_RE = /^[A-Z0-9]{4,8}$/;
+const DEFAULT_ROOM_CODE = 'LAN';
 const MAX_PEERS_PER_ROOM = 12;
 const MAX_PAYLOAD_BYTES = 4 * 1024 * 1024; // 4 MB cap for firmware sync
 
@@ -58,6 +58,8 @@ function getLanIPv4Addresses(): string[] {
     if (!list) continue;
     for (const info of list) {
       if (info.family === 'IPv4' && !info.internal) {
+        // Ignore APIPA link-local addresses (169.254.x.x) which are not routable on Wi-Fi LAN
+        if (info.address.startsWith('169.254.')) continue;
         ips.push(info.address);
       }
     }
@@ -195,11 +197,8 @@ async function startServer() {
       }
 
       if (type === 'join') {
-        const rawCode = sanitizeString(msg.roomCode, 8).toUpperCase();
-        if (!ROOM_CODE_RE.test(rawCode)) {
-          safeSend(ws, { type: 'error', message: 'Room code must be 4-8 letters or digits' });
-          return;
-        }
+        // Direct LAN auto-connect: no session pairing code required
+        const rawCode = DEFAULT_ROOM_CODE;
 
         // Leave any previous room first
         if (currentRoom && currentPeer) {
@@ -443,6 +442,60 @@ async function startServer() {
       server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
     });
+
+    // When HMR is disabled (ws: false), Vite 8 still injects /@vite/client which
+    // unconditionally opens a WebSocket and throws "WebSocket closed without opened."
+    // Serve a WebSocket-free client exporting the exact 5 symbols Vite modules expect.
+    const viteClientStub = `
+const sheetsMap = new Map();
+export function updateStyle(id, content) {
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement('style');
+    style.setAttribute('type', 'text/css');
+    style.setAttribute('data-vite-dev-id', id);
+    style.textContent = content;
+    document.head.appendChild(style);
+    sheetsMap.set(id, style);
+  } else if (style.textContent !== content) {
+    style.textContent = content;
+  }
+}
+export function removeStyle(id) {
+  const style = sheetsMap.get(id);
+  if (style) {
+    document.head.removeChild(style);
+    sheetsMap.delete(id);
+  }
+}
+export function createHotContext() {
+  return {
+    data: {},
+    accept() {},
+    acceptExports() {},
+    dispose() {},
+    prune() {},
+    decline() {},
+    invalidate() {},
+    on() {},
+    off() {},
+    send() {},
+  };
+}
+export function injectQuery(url, queryToInject) {
+  if (url[0] !== '.' && url[0] !== '/') return url;
+  const pathname = url.replace(/[?#].*$/, '');
+  const { search, hash } = new URL(url, 'http://vite.dev');
+  return \`\${pathname}?\${queryToInject}\${search ? '&' + search.slice(1) : ''}\${hash || ''}\`;
+}
+export class ErrorOverlay extends HTMLElement {}
+`;
+    app.get('/@vite/client', (_req, res) => {
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.send(viteClientStub);
+    });
+
     app.use(vite.middlewares);
   } else {
     const distPath = path.join(__dirname, 'dist');

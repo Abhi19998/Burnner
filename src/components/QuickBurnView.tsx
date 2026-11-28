@@ -52,7 +52,7 @@ interface QuickBurnViewProps {
   onRecordAdded: () => void;
   onOpenAdvanced: () => void;
   webConnectEnabled: boolean;
-  webConnectRoomCode: string;
+  webConnectUrl: string | null;
   webConnectPeersCount: number;
   remoteToolPeer: WebConnectPeer | null;
   remoteProgressEvent: RemoteProgressEvent | null;
@@ -73,7 +73,7 @@ export function QuickBurnView({
   onRecordAdded,
   onOpenAdvanced,
   webConnectEnabled,
-  webConnectRoomCode,
+  webConnectUrl,
   webConnectPeersCount,
   remoteToolPeer,
   remoteProgressEvent,
@@ -681,9 +681,11 @@ export function QuickBurnView({
                 ? remoteToolPeer?.tool?.connected
                   ? `WebConnect ON · ${remoteToolPeer.deviceLabel} USB Ready`
                   : webConnectPeersCount > 0
-                    ? `WebConnect ON · ${webConnectPeersCount} paired device(s) · Code ${webConnectRoomCode}`
-                    : `WebConnect ON · Code ${webConnectRoomCode} (Open IP in PC Chrome)`
-                : 'Wi-Fi WebConnect is OFF — Tap to access PC USB tool from Chrome'}
+                    ? `WebConnect ON · ${webConnectPeersCount} device(s) connected`
+                    : webConnectUrl
+                      ? `WebConnect ON · Open ${webConnectUrl} in PC Chrome`
+                      : 'WebConnect ON · Connect to Wi-Fi and tap to view IP'
+                : 'Wi-Fi WebConnect is OFF — Tap to open IP in PC Chrome'}
             </div>
           </div>
         </div>
