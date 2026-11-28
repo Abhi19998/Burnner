@@ -1,0 +1,6 @@
+{
+  "name": "MES Burn Mobile & Web",
+  "description": "Cross-platform microcontroller IC flashing, firmware verification, MEG decryptor, and MEC merger web application and PWA.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
