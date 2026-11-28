@@ -43,6 +43,7 @@ import {
   type RemoteResultEvent,
   type WebConnectPeer,
 } from '../lib/webConnect';
+import { saveBytesToDevice, saveTextToDevice } from '../lib/fileDownload';
 import { useToast } from './ToastProvider';
 
 interface QuickBurnViewProps {
@@ -115,6 +116,16 @@ export function QuickBurnView({
   const selectedChip: ChipSpec = useMemo(
     () => ALL_CHIPS.find((c) => c.id === selectedChipId) ?? ALL_CHIPS[5],
     [selectedChipId]
+  );
+
+  const isMobilePhone = otgCaps.isAndroid || otgCaps.isIos || otgCaps.hasNativeAndroidUsb;
+
+  const directOtgPlan = useMemo(
+    () =>
+      connectedDevice?.transport === 'WEBUSB'
+        ? hardwareTransport.getDirectOtgPlan(selectedChip)
+        : null,
+    [connectedDevice, selectedChip]
   );
 
   const setLog = (text: string, level: 'info' | 'success' | 'warn' | 'error' = 'info') => {
@@ -300,20 +311,16 @@ export function QuickBurnView({
     }
   };
 
-  const handleDownloadBridgeScript = () => {
-    const blob = new Blob([generateWindowsBridgeScript()], { type: 'text/javascript;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'mesburn-bridge.mjs';
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+  const handleDownloadBridgeScript = async () => {
+    const saved = await saveTextToDevice(
+      generateWindowsBridgeScript(),
+      'mesburn-bridge.mjs',
+      'text/javascript;charset=utf-8'
+    );
     notify({
       kind: 'firmware-parsed',
-      title: 'Downloaded mesburn-bridge.mjs',
-      detail: 'Run on Windows PC: npm install ws && node mesburn-bridge.mjs',
+      title: 'Saved mesburn-bridge.mjs',
+      detail: `${saved} · Run on Windows PC: npm install ws && node mesburn-bridge.mjs`,
     });
   };
 
@@ -447,26 +454,46 @@ export function QuickBurnView({
     setProgress(5);
 
     try {
-      if (connectedDevice.transport === 'WEBUSB' && selectedChip.family === 'EEPROM') {
-        const bytes = await hardwareTransport.readEepromDirect(selectedChip, setProgress, setLog);
-        const elapsed = Math.round(performance.now() - t0);
-        onReadbackChange(bytes);
-        appendBurnRecord({
-          chipName: selectedChip.name,
-          family: selectedChip.family,
-          action: 'READ',
-          transport: 'WEBUSB',
-          fileName: `${selectedChip.name}_read.bin`,
-          checksumSummary: `${bytes.length} B read`,
-          status: 'PASS',
-          durationMs: elapsed,
-        });
-        onRecordAdded();
-        notify({
-          kind: 'burn-pass',
-          title: `Read Complete · ${selectedChip.name}`,
-          detail: `${formatBytes(bytes.length)} read in ${elapsed} ms`,
-        });
+      if (connectedDevice.transport === 'WEBUSB') {
+        const plan = hardwareTransport.getDirectOtgPlan(selectedChip);
+        if (plan.readSupported) {
+          const bytes = await hardwareTransport.readChipDirectOtg(selectedChip, setProgress, setLog);
+          const elapsed = Math.round(performance.now() - t0);
+          onReadbackChange(bytes);
+          appendBurnRecord({
+            chipName: selectedChip.name,
+            family: selectedChip.family,
+            action: 'READ',
+            transport: 'WEBUSB',
+            fileName: `${selectedChip.name}_read.bin`,
+            checksumSummary: `${bytes.length} B read (${plan.modeLabel})`,
+            status: 'PASS',
+            durationMs: elapsed,
+          });
+          onRecordAdded();
+          notify({
+            kind: 'burn-pass',
+            title: `Read Complete · ${selectedChip.name}`,
+            detail: `${formatBytes(bytes.length)} read via Phone OTG in ${elapsed} ms`,
+          });
+        } else if (plan.supported && plan.burnSupported) {
+          setProgress(0);
+          const msg = `${plan.modeLabel} supports direct Burn on phone, but ROM bootloader does not support full flash Readback. Upload your firmware in Step 3 and tap Burn.`;
+          setStatus({ level: 'warn', text: msg });
+          notify({ kind: 'warn', title: 'Burn-Only Bootloader Mode', detail: msg, flashScreen: false });
+        } else {
+          setProgress(0);
+          const msg =
+            plan.reason ||
+            `${selectedChip.name} is not supported directly by ${connectedDevice.name} on USB-OTG.`;
+          setStatus({ level: 'warn', text: msg });
+          notify({
+            kind: 'warn',
+            title: plan.mismatch ? 'Programmer & IC Mismatch' : 'Direct OTG Unsupported',
+            detail: msg,
+            flashScreen: false,
+          });
+        }
       } else if (connectedDevice.transport === 'PC_BRIDGE') {
         const res = await hardwareTransport.runBridgeCommand(
           {
@@ -510,10 +537,10 @@ export function QuickBurnView({
         });
       } else {
         setProgress(0);
-        setShowBridgeInput(true);
-        const msg = `${selectedChip.name} requires Windows PC Bridge (${selectedChip.desktopTool}) to read. Download mesburn-bridge.mjs and click Connect PC Bridge in Step 1.`;
+        if (!isMobilePhone) setShowBridgeInput(true);
+        const msg = `Connect a compatible USB-OTG programmer in Step 1 to read ${selectedChip.name}.`;
         setStatus({ level: 'warn', text: msg });
-        notify({ kind: 'warn', title: 'PC Bridge Required', detail: msg });
+        notify({ kind: 'warn', title: 'USB-OTG Tool Needed', detail: msg, flashScreen: false });
       }
     } catch (err) {
       setProgress(0);
@@ -580,41 +607,63 @@ export function QuickBurnView({
     setProgress(5);
 
     try {
-      if (connectedDevice.transport === 'WEBUSB' && selectedChip.family === 'EEPROM') {
-        const res = await hardwareTransport.burnAndVerifyEepromDirect(
-          selectedChip,
-          firmware.binary,
-          setProgress,
-          setLog
-        );
-        const elapsed = Math.round(performance.now() - t0);
-        onReadbackChange(res.readback);
+      if (connectedDevice.transport === 'WEBUSB') {
+        const plan = hardwareTransport.getDirectOtgPlan(selectedChip);
+        if (plan.burnSupported) {
+          const res = await hardwareTransport.burnChipDirectOtg(
+            selectedChip,
+            firmware.binary,
+            setProgress,
+            setLog
+          );
+          const elapsed = Math.round(performance.now() - t0);
+          if (res.readback && res.readback.length > 0) {
+            onReadbackChange(res.readback);
+          }
 
-        if (res.verified && firmware.meg) {
-          consumeQuotaBurn(firmware.meg.packageKey);
+          if (res.verified && firmware.meg) {
+            consumeQuotaBurn(firmware.meg.packageKey);
+          }
+
+          appendBurnRecord({
+            chipName: selectedChip.name,
+            family: selectedChip.family,
+            action: 'BURN_VERIFY',
+            transport: 'WEBUSB',
+            fileName: firmware.fileName,
+            checksumSummary: firmware.primaryChecksum,
+            status: res.verified ? 'PASS' : 'FAIL',
+            durationMs: elapsed,
+            note: res.verified ? `${plan.modeLabel} Burn & Verify PASS` : `${res.mismatchCount} mismatches`,
+          });
+          onRecordAdded();
+          notify({
+            kind: res.verified ? 'burn-pass' : 'burn-fail',
+            title: res.verified
+              ? `BURN PASS · ${selectedChip.name}`
+              : `BURN VERIFY FAIL · ${selectedChip.name}`,
+            detail: res.verified
+              ? `${firmware.primaryChecksum} · verified in ${elapsed} ms`
+              : `${res.mismatchCount} byte mismatch(es) detected`,
+          });
+        } else if (plan.supported && plan.readSupported) {
+          setProgress(0);
+          const msg = `${plan.modeLabel} currently supports direct Readback on ${selectedChip.name}. For direct Phone OTG flashing, use an ST-LINK or USB-UART bootloader adapter.`;
+          setStatus({ level: 'warn', text: msg });
+          notify({ kind: 'warn', title: 'Read-Only Direct Mode', detail: msg, flashScreen: false });
+        } else {
+          setProgress(0);
+          const msg =
+            plan.reason ||
+            `${selectedChip.name} is not supported directly by ${connectedDevice.name} on USB-OTG.`;
+          setStatus({ level: 'warn', text: msg });
+          notify({
+            kind: 'warn',
+            title: plan.mismatch ? 'Programmer & IC Mismatch' : 'Direct OTG Unsupported',
+            detail: msg,
+            flashScreen: false,
+          });
         }
-
-        appendBurnRecord({
-          chipName: selectedChip.name,
-          family: selectedChip.family,
-          action: 'BURN_VERIFY',
-          transport: 'WEBUSB',
-          fileName: firmware.fileName,
-          checksumSummary: firmware.primaryChecksum,
-          status: res.verified ? 'PASS' : 'FAIL',
-          durationMs: elapsed,
-          note: res.verified ? 'CH341A WebUSB Burn & Verify PASS' : `${res.mismatchCount} mismatches`,
-        });
-        onRecordAdded();
-        notify({
-          kind: res.verified ? 'burn-pass' : 'burn-fail',
-          title: res.verified
-            ? `BURN PASS · ${selectedChip.name}`
-            : `BURN VERIFY FAIL · ${selectedChip.name}`,
-          detail: res.verified
-            ? `${firmware.primaryChecksum} · 100% verified in ${elapsed} ms`
-            : `${res.mismatchCount} byte mismatch(es) detected`,
-        });
       } else if (connectedDevice.transport === 'PC_BRIDGE') {
         const res = await hardwareTransport.runBridgeCommand(
           {
@@ -662,10 +711,10 @@ export function QuickBurnView({
         });
       } else {
         setProgress(0);
-        setShowBridgeInput(true);
-        const msg = `${selectedChip.name} requires Windows PC Bridge (${selectedChip.desktopTool}) to burn. Download mesburn-bridge.mjs and click Connect PC Bridge in Step 1.`;
+        if (!isMobilePhone) setShowBridgeInput(true);
+        const msg = `Connect a compatible USB-OTG programmer in Step 1 to burn ${selectedChip.name}.`;
         setStatus({ level: 'warn', text: msg });
-        notify({ kind: 'warn', title: 'PC Bridge Required', detail: msg });
+        notify({ kind: 'warn', title: 'USB-OTG Tool Needed', detail: msg, flashScreen: false });
       }
     } catch (err) {
       setProgress(0);
@@ -677,19 +726,14 @@ export function QuickBurnView({
     }
   };
 
-  const handleDownloadReadback = () => {
+  const handleDownloadReadback = async () => {
     if (!readbackBuffer) return;
-    const copy = new Uint8Array(readbackBuffer.byteLength);
-    copy.set(readbackBuffer);
-    const blob = new Blob([copy.buffer], { type: 'application/octet-stream' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${selectedChip.name}_readback.bin`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+    const saved = await saveBytesToDevice(readbackBuffer, `${selectedChip.name}_readback.bin`);
+    notify({
+      kind: 'burn-pass',
+      title: 'Readback Saved',
+      detail: saved,
+    });
   };
 
   return (
@@ -823,45 +867,89 @@ export function QuickBurnView({
                 </div>
               </div>
 
-              {/* Inline PC Bridge action bar when USB tool is detected for a vendor-CLI IC */}
-              {connectedDevice.transport === 'WEBUSB' && selectedChip.family !== 'EEPROM' && (
-                <div className="pt-2.5 border-t border-emerald-200/80 dark:border-emerald-800/70 space-y-2">
-                  <div className="text-[11px] text-emerald-950/90 dark:text-emerald-200/90 leading-relaxed">
-                    Tool detected! Flashing/reading <strong className="font-mono">{selectedChip.name}</strong> uses{' '}
-                    <strong className="font-mono">{selectedChip.desktopTool}</strong> via Windows PC Bridge (auto-releases USB):
+              {/* Direct Phone USB-OTG status / mismatch helper (PC-free first!) */}
+              {connectedDevice.transport === 'WEBUSB' && directOtgPlan && (
+                directOtgPlan.supported ? (
+                  <div className="pt-2.5 border-t border-emerald-200/80 dark:border-emerald-800/70 space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-emerald-950 dark:text-emerald-100">
+                        {directOtgPlan.modeLabel}
+                      </span>
+                      <span className="text-[11px] font-mono text-emerald-800 dark:text-emerald-300">
+                        {directOtgPlan.readSupported && directOtgPlan.burnSupported
+                          ? 'Direct Read + Burn · No PC'
+                          : directOtgPlan.burnSupported
+                            ? 'Direct Burn · No PC'
+                            : 'Direct Read · No PC'}
+                      </span>
+                    </div>
+                    {directOtgPlan.wiringHint && (
+                      <div className="text-[11px] text-emerald-900/90 dark:text-emerald-200/85 leading-relaxed">
+                        {directOtgPlan.wiringHint}
+                      </div>
+                    )}
                   </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={handleDownloadBridgeScript}
-                      className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-white dark:bg-slate-800 border border-emerald-300 dark:border-emerald-700 text-xs font-medium text-emerald-900 dark:text-emerald-200 hover:bg-emerald-100/70 dark:hover:bg-slate-700 cursor-pointer"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      <span>Download mesburn-bridge.mjs</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={isBusy}
-                      onClick={() => handleConnectBridge()}
-                      className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-teal-700 hover:bg-teal-600 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
-                    >
-                      <Server className="w-3.5 h-3.5" />
-                      <span>Connect PC Bridge</span>
-                    </button>
+                ) : directOtgPlan.mismatch ? (
+                  <div className="pt-2.5 border-t border-emerald-200/80 dark:border-emerald-800/70 space-y-2">
+                    <div className="rounded-lg bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800/80 px-3 py-2 text-[11px] text-amber-950 dark:text-amber-200 leading-relaxed">
+                      {directOtgPlan.reason}
+                    </div>
+                    {directOtgPlan.suggestedChipId && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onSelectChipId(directOtgPlan.suggestedChipId!);
+                          setStatus({ level: 'idle', text: '' });
+                        }}
+                        className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg bg-teal-700 hover:bg-teal-600 text-white text-xs font-semibold cursor-pointer"
+                      >
+                        <Cpu className="w-3.5 h-3.5" />
+                        <span>Switch IC to {directOtgPlan.suggestedChipId}</span>
+                      </button>
+                    )}
                   </div>
-                  <div className="flex flex-col sm:flex-row sm:items-center gap-1.5">
-                    <input
-                      type="text"
-                      value={bridgeUrl}
-                      onChange={(e) => setBridgeUrl(e.target.value)}
-                      placeholder="ws://127.0.0.1:8765"
-                      className="flex-1 h-8 px-2.5 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-white/90 dark:bg-slate-900 font-mono text-[11px] text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-500"
-                    />
-                    <code className="text-[10px] font-mono text-emerald-900/80 dark:text-emerald-300/80 whitespace-nowrap">
-                      npm i ws &amp;&amp; node mesburn-bridge.mjs
-                    </code>
+                ) : (
+                  <div className="pt-2.5 border-t border-emerald-200/80 dark:border-emerald-800/70 space-y-2">
+                    <div className="text-[11px] text-emerald-950/90 dark:text-emerald-200/90 leading-relaxed">
+                      {directOtgPlan.reason}
+                    </div>
+                    {!isMobilePhone && (
+                      <>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={handleDownloadBridgeScript}
+                            className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg bg-white dark:bg-slate-800 border border-emerald-300 dark:border-emerald-700 text-xs font-medium text-emerald-900 dark:text-emerald-200 hover:bg-emerald-100/70 dark:hover:bg-slate-700 cursor-pointer"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            <span>Download mesburn-bridge.mjs</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleConnectBridge()}
+                            className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg bg-teal-700 hover:bg-teal-600 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+                          >
+                            <Server className="w-3.5 h-3.5" />
+                            <span>Connect PC Bridge</span>
+                          </button>
+                        </div>
+                        <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                          <input
+                            type="text"
+                            value={bridgeUrl}
+                            onChange={(e) => setBridgeUrl(e.target.value)}
+                            placeholder="ws://127.0.0.1:8765"
+                            className="w-full sm:flex-1 h-10 px-3 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-white/90 dark:bg-slate-900 font-mono text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-500"
+                          />
+                          <code className="text-[10px] font-mono text-emerald-900/80 dark:text-emerald-300/80 whitespace-nowrap">
+                            npm i ws &amp;&amp; node mesburn-bridge.mjs
+                          </code>
+                        </div>
+                      </>
+                    )}
                   </div>
-                </div>
+                )
               )}
             </div>
           ) : remoteToolPeer?.tool?.connected ? (
@@ -895,7 +983,7 @@ export function QuickBurnView({
                   value={bridgeUrl}
                   onChange={(e) => setBridgeUrl(e.target.value)}
                   placeholder="ws://127.0.0.1:8765"
-                  className="flex-1 h-11 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-500"
+                  className="w-full sm:flex-1 h-11 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-500"
                 />
                 <button
                   type="button"

@@ -17,6 +17,7 @@ import {
   type BurnRecord,
   type QuotaEntry,
 } from '../lib/storage';
+import { saveTextToDevice } from '../lib/fileDownload';
 import type { Translations } from '../lib/i18n';
 
 interface RecordsViewProps {
@@ -58,17 +59,13 @@ export function RecordsView({ t, refreshTick }: RecordsViewProps) {
   const passCount = records.filter((r) => r.status === 'PASS').length;
   const failCount = records.filter((r) => r.status === 'FAIL').length;
 
-  const handleExportCsv = () => {
+  const handleExportCsv = async () => {
     const csv = exportHistoryToCsv(filteredRecords);
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `mesburn_records_${new Date().toISOString().slice(0, 10)}.csv`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+    await saveTextToDevice(
+      csv,
+      `mesburn_records_${new Date().toISOString().slice(0, 10)}.csv`,
+      'text/csv;charset=utf-8'
+    );
   };
 
   const handleClearHistory = () => {

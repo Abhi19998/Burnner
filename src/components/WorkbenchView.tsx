@@ -38,6 +38,7 @@ import {
   type ReadbackDiffResult,
 } from '../lib/firmwareEngine';
 import { hardwareTransport, type ConnectedDevice } from '../lib/hardwareTransport';
+import { saveBytesToDevice } from '../lib/fileDownload';
 import {
   appendBurnRecord,
   checkClockRollback,
@@ -350,47 +351,65 @@ export function WorkbenchView({
     setInspectorTab('console');
 
     try {
-      if (connectedDevice.transport === 'WEBUSB' && selectedChip.family === 'EEPROM') {
-        const res = await hardwareTransport.burnAndVerifyEepromDirect(
-          selectedChip,
-          firmware.binary,
-          setProgress,
-          addLog
-        );
-        setReadbackBuffer(res.readback);
-        const diff = await compareReadbackBytes(
-          firmware.binary.subarray(0, Math.min(firmware.binary.length, selectedChip.flashBytes)),
-          res.readback.subarray(0, Math.min(firmware.binary.length, selectedChip.flashBytes))
-        );
-        setReadbackDiff(diff);
+      if (connectedDevice.transport === 'WEBUSB') {
+        const plan = hardwareTransport.getDirectOtgPlan(selectedChip);
+        if (plan.burnSupported) {
+          const res = await hardwareTransport.burnChipDirectOtg(
+            selectedChip,
+            firmware.binary,
+            setProgress,
+            addLog
+          );
+          if (res.readback && res.readback.length > 0) {
+            setReadbackBuffer(res.readback);
+            const compareLen = Math.min(firmware.binary.length, res.readback.length, selectedChip.flashBytes);
+            const diff = await compareReadbackBytes(
+              firmware.binary.subarray(0, compareLen),
+              res.readback.subarray(0, compareLen)
+            );
+            setReadbackDiff(diff);
+          }
 
-        if (res.verified && quotaEntry) {
-          const updated = consumeQuotaBurn(quotaEntry.packageKey);
-          if (updated) setQuotaEntry(updated);
+          if (res.verified && quotaEntry) {
+            const updated = consumeQuotaBurn(quotaEntry.packageKey);
+            if (updated) setQuotaEntry(updated);
+          }
+
+          const elapsed = Math.round(performance.now() - t0);
+          appendBurnRecord({
+            chipName: selectedChip.name,
+            family: selectedChip.family,
+            action: 'BURN_VERIFY',
+            transport: 'WEBUSB',
+            fileName: firmware.fileName,
+            checksumSummary: firmware.primaryChecksum,
+            status: res.verified ? 'PASS' : 'FAIL',
+            durationMs: elapsed,
+            note: res.verified ? `${plan.modeLabel} write + verify PASS` : `${res.mismatchCount} mismatches`,
+          });
+          onRecordAdded();
+          notify({
+            kind: res.verified ? 'burn-pass' : 'burn-fail',
+            title: res.verified
+              ? `BURN PASS · ${selectedChip.name}`
+              : `BURN VERIFY FAIL · ${selectedChip.name}`,
+            detail: res.verified
+              ? `${firmware.primaryChecksum} · verified in ${elapsed} ms`
+              : `${res.mismatchCount} byte mismatch(es)`,
+          });
+        } else {
+          setProgress(0);
+          const msg =
+            plan.reason ||
+            `${plan.modeLabel} does not support direct USB-OTG Burn for ${selectedChip.name}.`;
+          addLog(msg, 'warn');
+          notify({
+            kind: 'warn',
+            title: plan.mismatch ? 'Programmer & IC Mismatch' : 'Direct OTG Burn Unsupported',
+            detail: msg,
+            flashScreen: false,
+          });
         }
-
-        const elapsed = Math.round(performance.now() - t0);
-        appendBurnRecord({
-          chipName: selectedChip.name,
-          family: selectedChip.family,
-          action: 'BURN_VERIFY',
-          transport: 'WEBUSB',
-          fileName: firmware.fileName,
-          checksumSummary: firmware.primaryChecksum,
-          status: res.verified ? 'PASS' : 'FAIL',
-          durationMs: elapsed,
-          note: res.verified ? 'CH341A WebUSB write + readback verified' : `${res.mismatchCount} mismatches`,
-        });
-        onRecordAdded();
-        notify({
-          kind: res.verified ? 'burn-pass' : 'burn-fail',
-          title: res.verified
-            ? `BURN PASS · ${selectedChip.name}`
-            : `BURN VERIFY FAIL · ${selectedChip.name}`,
-          detail: res.verified
-            ? `${firmware.primaryChecksum} · verified in ${elapsed} ms`
-            : `${res.mismatchCount} byte mismatch(es)`,
-        });
       } else if (connectedDevice.transport === 'PC_BRIDGE') {
         const res = await hardwareTransport.runBridgeCommand(
           {
@@ -440,9 +459,9 @@ export function WorkbenchView({
         });
       } else {
         setProgress(0);
-        const msg = `Direct ${connectedDevice.transport} flashing is only open-protocol for 24Cxx EEPROM (CH341A). Switch to Windows PC Bridge to invoke ${selectedChip.desktopTool} for ${selectedChip.name}.`;
+        const msg = `Connect a compatible USB-OTG programmer (CH341A, ST-LINK, CMSIS-DAP, or USB-UART) to flash ${selectedChip.name} directly.`;
         addLog(msg, 'warn');
-        notify({ kind: 'warn', title: 'PC Bridge Required', detail: msg });
+        notify({ kind: 'warn', title: 'USB-OTG Tool Required', detail: msg, flashScreen: false });
       }
     } catch (err) {
       setProgress(0);
@@ -463,34 +482,45 @@ export function WorkbenchView({
     setIsBusy(true);
     setProgress(5);
     try {
-      if (connectedDevice.transport === 'WEBUSB' && selectedChip.family === 'EEPROM') {
-        const bytes = await hardwareTransport.readEepromDirect(selectedChip, setProgress, addLog);
-        const elapsed = Math.round(performance.now() - t0);
-        setReadbackBuffer(bytes);
-        setHexSource('readback');
-        setHexOffset(0);
-        setInspectorTab('hex');
+      if (connectedDevice.transport === 'WEBUSB') {
+        const plan = hardwareTransport.getDirectOtgPlan(selectedChip);
+        if (plan.readSupported) {
+          const bytes = await hardwareTransport.readChipDirectOtg(selectedChip, setProgress, addLog);
+          const elapsed = Math.round(performance.now() - t0);
+          setReadbackBuffer(bytes);
+          setHexSource('readback');
+          setHexOffset(0);
+          setInspectorTab('hex');
 
-        if (firmware) {
-          const diff = await compareReadbackBytes(firmware.binary, bytes);
-          setReadbackDiff(diff);
+          if (firmware) {
+            const diff = await compareReadbackBytes(firmware.binary, bytes);
+            setReadbackDiff(diff);
+          }
+          appendBurnRecord({
+            chipName: selectedChip.name,
+            family: selectedChip.family,
+            action: 'READ',
+            transport: 'WEBUSB',
+            fileName: `${selectedChip.name}_readback.bin`,
+            checksumSummary: `${bytes.length} B read (${plan.modeLabel})`,
+            status: 'PASS',
+            durationMs: elapsed,
+          });
+          onRecordAdded();
+          notify({
+            kind: 'burn-pass',
+            title: `Read Complete · ${selectedChip.name}`,
+            detail: `${formatBytes(bytes.length)} read via Phone OTG in ${elapsed} ms`,
+          });
+        } else {
+          setProgress(0);
+          const msg =
+            plan.supported && plan.burnSupported
+              ? `${plan.modeLabel} supports Burn mode only; ROM bootloader does not allow full flash Readback.`
+              : plan.reason || `${plan.modeLabel} does not support direct USB-OTG Read for ${selectedChip.name}.`;
+          addLog(msg, 'warn');
+          notify({ kind: 'warn', title: 'Direct OTG Read Unavailable', detail: msg, flashScreen: false });
         }
-        appendBurnRecord({
-          chipName: selectedChip.name,
-          family: selectedChip.family,
-          action: 'READ',
-          transport: 'WEBUSB',
-          fileName: `${selectedChip.name}_readback.bin`,
-          checksumSummary: `${bytes.length} B read`,
-          status: 'PASS',
-          durationMs: elapsed,
-        });
-        onRecordAdded();
-        notify({
-          kind: 'burn-pass',
-          title: `Read Complete · ${selectedChip.name}`,
-          detail: `${formatBytes(bytes.length)} read in ${elapsed} ms`,
-        });
       } else if (connectedDevice.transport === 'PC_BRIDGE') {
         const res = await hardwareTransport.runBridgeCommand(
           {
@@ -526,7 +556,7 @@ export function WorkbenchView({
         });
       } else {
         setProgress(0);
-        addLog(`Switch to PC Bridge to read ${selectedChip.name} via ${selectedChip.desktopTool}.`, 'warn');
+        addLog(`Connect a compatible USB-OTG programmer to read ${selectedChip.name}.`, 'warn');
       }
     } catch (err) {
       setProgress(0);
@@ -663,20 +693,11 @@ export function WorkbenchView({
     }
   };
 
-  const handleExportBinary = () => {
+  const handleExportBinary = async () => {
     const activeBytes = hexSource === 'readback' ? readbackBuffer : firmware?.binary;
     if (!activeBytes || activeBytes.length === 0) return;
-    const copy = new Uint8Array(activeBytes.byteLength);
-    copy.set(activeBytes);
-    const blob = new Blob([copy.buffer], { type: 'application/octet-stream' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${selectedChip.name}_${hexSource}.bin`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+    const saved = await saveBytesToDevice(activeBytes, `${selectedChip.name}_${hexSource}.bin`);
+    notify({ kind: 'burn-pass', title: 'Saved Binary', detail: saved });
   };
 
   const activeHexBytes = hexSource === 'readback' ? readbackBuffer : firmware?.binary ?? null;
@@ -891,7 +912,7 @@ export function WorkbenchView({
                   value={bridgeUrl}
                   onChange={(e) => setBridgeUrl(e.target.value)}
                   placeholder="ws://192.168.1.100:8765"
-                  className="flex-1 h-10 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-500"
+                  className="w-full sm:flex-1 h-10 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-500"
                 />
                 <button
                   type="button"

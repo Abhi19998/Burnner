@@ -19,6 +19,7 @@ import {
   type MecMergeResult,
 } from '../lib/firmwareEngine';
 import { appendBurnRecord } from '../lib/storage';
+import { saveTextToDevice } from '../lib/fileDownload';
 import type { Translations } from '../lib/i18n';
 import { useToast } from './ToastProvider';
 
@@ -84,16 +85,9 @@ export function MecMergerView({ t, onRecordAdded }: MecMergerViewProps) {
       })()
     : null;
 
-  const downloadTextFile = (content: string, filename: string) => {
-    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+  const downloadTextFile = async (content: string, filename: string) => {
+    const saved = await saveTextToDevice(content, filename);
+    notify({ kind: 'burn-pass', title: 'File Saved', detail: saved });
   };
 
   const handleMerge = () => {

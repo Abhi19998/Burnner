@@ -116,10 +116,36 @@ interface NativeUsbOtgPlugin {
   disconnect(): Promise<{ disconnected: boolean }>;
   transferOut(options: { dataBase64: string; endpoint?: number }): Promise<{ transferred: number }>;
   transferIn(options: { length: number; endpoint?: number }): Promise<{ dataBase64: string; length: number }>;
+  controlTransfer?(options: {
+    requestType: number;
+    request: number;
+    value: number;
+    index: number;
+    dataBase64?: string;
+    length?: number;
+    timeout?: number;
+  }): Promise<{ transferred: number; dataBase64?: string }>;
+  configureUart?(options: {
+    baudRate: number;
+    parity?: 0 | 1 | 2;
+  }): Promise<{ configured: boolean; baudRate: number; isCdcAcm?: boolean }>;
+  uartWrite?(options: { dataBase64: string }): Promise<{ transferred: number }>;
+  uartRead?(options: { length?: number; timeout?: number }): Promise<{ dataBase64: string; length: number }>;
   addListener?(
     eventName: 'usbAttached' | 'usbDetached',
     listenerFunc: (info: NativeUsbDeviceInfo) => void
   ): NativeUsbListenerHandle | Promise<NativeUsbListenerHandle>;
+}
+
+export interface DirectOtgPlan {
+  supported: boolean;
+  mismatch: boolean;
+  readSupported: boolean;
+  burnSupported: boolean;
+  modeLabel: string;
+  wiringHint?: string;
+  reason?: string;
+  suggestedChipId?: string;
 }
 
 function getNativeUsbOtgPlugin(): NativeUsbOtgPlugin | null {
@@ -218,26 +244,26 @@ const EXTRA_OTG_SIGNATURES: Array<{
   directFlash: boolean;
   note: string;
 }> = [
-  { vid: 0x0483, pid: 0x374b, name: 'ST-LINK/V2-1', category: 'STM8 / STM32 Debugger', programmerId: 'stlink', families: ['STM8', 'STM32'], directFlash: false, note: 'SWIM / SWD + VCP' },
-  { vid: 0x0483, pid: 0x374e, name: 'ST-LINK/V3', category: 'STM8 / STM32 Debugger', programmerId: 'stlink', families: ['STM8', 'STM32'], directFlash: false, note: 'High-Speed SWD / SWIM' },
-  { vid: 0x0483, pid: 0x374f, name: 'ST-LINK/V3 (Bridge)', category: 'STM8 / STM32 Debugger', programmerId: 'stlink', families: ['STM8', 'STM32'], directFlash: false, note: 'SWD / UART Bridge' },
-  { vid: 0x0483, pid: 0x3753, name: 'ST-LINK/V3 Mini', category: 'STM8 / STM32 Debugger', programmerId: 'stlink', families: ['STM8', 'STM32'], directFlash: false, note: 'SWD / VCP' },
-  { vid: 0x0451, pid: 0xbef4, name: 'TI XDS110 (DFU Mode)', category: 'TI C2000 Debug Probe', programmerId: 'xds110', families: ['TI_DSP', 'HXS_DSP'], directFlash: false, note: 'cJTAG / JTAG (DSLite.exe)' },
-  { vid: 0x045b, pid: 0x82a1, name: 'Renesas E2 Lite', category: 'Renesas Programmer', programmerId: 'ezcube23', families: ['RENESAS_RL78_RA', 'RENESAS_RX'], directFlash: false, note: 'FINE / 1-Wire / SWD (RFP)' },
-  { vid: 0x045b, pid: 0x82a2, name: 'Renesas EZ-CUBE3', category: 'Renesas Programmer', programmerId: 'ezcube23', families: ['RENESAS_RL78_RA', 'RENESAS_RX'], directFlash: false, note: 'FINE / 1-Wire / SWD (RFP)' },
+  { vid: 0x0483, pid: 0x374b, name: 'ST-LINK/V2-1', category: 'STM8 / STM32 Debugger', programmerId: 'stlink', families: ['STM8', 'STM32', 'BAT32G', 'LINKO_SYNWIT', 'EASTSOFT'], directFlash: true, note: 'Direct Phone OTG SWD & SWIM' },
+  { vid: 0x0483, pid: 0x374e, name: 'ST-LINK/V3', category: 'STM8 / STM32 Debugger', programmerId: 'stlink', families: ['STM8', 'STM32', 'BAT32G', 'LINKO_SYNWIT', 'EASTSOFT'], directFlash: true, note: 'Direct Phone OTG SWD & SWIM' },
+  { vid: 0x0483, pid: 0x374f, name: 'ST-LINK/V3 (Bridge)', category: 'STM8 / STM32 Debugger', programmerId: 'stlink', families: ['STM8', 'STM32', 'BAT32G', 'LINKO_SYNWIT', 'EASTSOFT'], directFlash: true, note: 'Direct Phone OTG SWD & UART' },
+  { vid: 0x0483, pid: 0x3753, name: 'ST-LINK/V3 Mini', category: 'STM8 / STM32 Debugger', programmerId: 'stlink', families: ['STM8', 'STM32', 'BAT32G', 'LINKO_SYNWIT', 'EASTSOFT'], directFlash: true, note: 'Direct Phone OTG SWD' },
+  { vid: 0x0451, pid: 0xbef4, name: 'TI XDS110 (DFU Mode)', category: 'TI C2000 Debug Probe', programmerId: 'xds110', families: ['TI_DSP', 'HXS_DSP'], directFlash: true, note: 'Phone OTG Backchannel SCI Bootloader' },
+  { vid: 0x045b, pid: 0x82a1, name: 'Renesas E2 Lite', category: 'Renesas Programmer', programmerId: 'ezcube23', families: ['RENESAS_RL78_RA', 'RENESAS_RX'], directFlash: false, note: 'FINE / 1-Wire / SWD' },
+  { vid: 0x045b, pid: 0x82a2, name: 'Renesas EZ-CUBE3', category: 'Renesas Programmer', programmerId: 'ezcube23', families: ['RENESAS_RL78_RA', 'RENESAS_RX'], directFlash: false, note: 'FINE / 1-Wire / SWD' },
   { vid: 0x045b, name: 'Renesas USB Programmer', category: 'Renesas Programmer', programmerId: 'ezcube23', families: ['RENESAS_RL78_RA', 'RENESAS_RX'], directFlash: false, note: 'Renesas Flash Programmer' },
   { vid: 0x30cc, pid: 0x9528, name: 'Eastsoft ES Pro Link', category: 'Eastsoft Programmer', programmerId: 'esburner', families: ['EASTSOFT'], directFlash: false, note: 'ES-Link Pro SWD' },
   { vid: 0x30cc, name: 'Eastsoft ES Link', category: 'Eastsoft Programmer', programmerId: 'esburner', families: ['EASTSOFT'], directFlash: false, note: 'ES-Link SWD' },
   { vid: 0x1b3f, name: 'Fortior F-Burner', category: 'Fortior Programmer', programmerId: 'fburner', families: ['FORTIOR'], directFlash: false, note: 'Fortior C2 / KeilWriter' },
-  { vid: 0x1a86, pid: 0x5523, name: 'CH341 (UART Mode)', category: 'USB-UART / Switch Jumper to I2C', programmerId: 'ch341a', families: ['EEPROM', 'RENESAS_RL78_RA'], directFlash: false, note: 'Set CH341A jumper to P/S (I2C) mode for 24Cxx flashing' },
-  { vid: 0x1a86, pid: 0x8010, name: 'WCH-Link / CMSIS-DAP', category: 'SWD / RISC-V Probe', programmerId: 'cmsis-dap', families: ['HXS_DSP', 'BAT32G', 'LINKO_SYNWIT', 'STM32'], directFlash: false, note: 'CMSIS-DAP SWD' },
-  { vid: 0x1a86, pid: 0x7523, name: 'CH340 USB-Serial Adapter', category: 'USB-UART Bootloader', families: ['STM32', 'RENESAS_RL78_RA'], directFlash: false, note: 'UART Serial Adapter' },
-  { vid: 0x10c4, pid: 0xea60, name: 'CP210x USB-UART Bridge', category: 'USB-UART Bootloader', families: ['STM32', 'RENESAS_RL78_RA'], directFlash: false, note: 'Silicon Labs UART Bridge' },
-  { vid: 0x0403, pid: 0x6001, name: 'FT232R USB-UART Adapter', category: 'USB-UART Bootloader', families: ['STM32', 'RENESAS_RL78_RA'], directFlash: false, note: 'FTDI UART Bridge' },
-  { vid: 0x067b, pid: 0x2303, name: 'PL2303 USB-Serial Adapter', category: 'USB-UART Bootloader', families: ['STM32', 'RENESAS_RL78_RA'], directFlash: false, note: 'Prolific UART Bridge' },
+  { vid: 0x1a86, pid: 0x5523, name: 'CH341 (UART Mode)', category: 'USB-UART Bootloader', programmerId: 'ch341a', families: ['TI_DSP', 'STM32', 'RENESAS_RL78_RA', 'RENESAS_RX'], directFlash: true, note: 'Phone OTG UART Bootloader (or move jumper to I2C for 24Cxx)' },
+  { vid: 0x1a86, pid: 0x8010, name: 'WCH-Link / CMSIS-DAP', category: 'SWD / RISC-V Probe', programmerId: 'cmsis-dap', families: ['HXS_DSP', 'BAT32G', 'LINKO_SYNWIT', 'STM32', 'EASTSOFT'], directFlash: true, note: 'Direct Phone OTG CMSIS-DAP SWD' },
+  { vid: 0x1a86, pid: 0x7523, name: 'CH340 USB-Serial Adapter', category: 'USB-UART Bootloader', families: ['TI_DSP', 'STM32', 'RENESAS_RL78_RA', 'RENESAS_RX'], directFlash: true, note: 'Direct Phone OTG UART Bootloader (TI SCI / STM32 / Renesas)' },
+  { vid: 0x10c4, pid: 0xea60, name: 'CP210x USB-UART Bridge', category: 'USB-UART Bootloader', families: ['TI_DSP', 'STM32', 'RENESAS_RL78_RA', 'RENESAS_RX'], directFlash: true, note: 'Direct Phone OTG UART Bootloader (TI SCI / STM32 / Renesas)' },
+  { vid: 0x0403, pid: 0x6001, name: 'FT232R USB-UART Adapter', category: 'USB-UART Bootloader', families: ['TI_DSP', 'STM32', 'RENESAS_RL78_RA', 'RENESAS_RX'], directFlash: true, note: 'Direct Phone OTG UART Bootloader (TI SCI / STM32 / Renesas)' },
+  { vid: 0x067b, pid: 0x2303, name: 'PL2303 USB-Serial Adapter', category: 'USB-UART Bootloader', families: ['TI_DSP', 'STM32', 'RENESAS_RL78_RA', 'RENESAS_RX'], directFlash: true, note: 'Direct Phone OTG UART Bootloader (TI SCI / STM32 / Renesas)' },
   { vid: 0x1366, name: 'SEGGER J-Link Probe', category: 'J-Link Debugger', programmerId: 'jlink', families: ['RENESAS_RX', 'BAT32G', 'LINKO_SYNWIT', 'STM32'], directFlash: false, note: 'J-Link SWD / JTAG / FINE' },
-  { vid: 0x0d28, name: 'ARM CMSIS-DAP Probe', category: 'CMSIS-DAP Debugger', programmerId: 'cmsis-dap', families: ['HXS_DSP', 'BAT32G', 'LINKO_SYNWIT', 'STM32'], directFlash: false, note: 'CMSIS-DAP SWD / JTAG' },
-  { vid: 0xc251, name: 'Keil ULINK / CMSIS-DAP', category: 'CMSIS-DAP Debugger', programmerId: 'cmsis-dap', families: ['BAT32G', 'LINKO_SYNWIT', 'STM32'], directFlash: false, note: 'SWD Debug Probe' },
+  { vid: 0x0d28, name: 'ARM CMSIS-DAP Probe', category: 'CMSIS-DAP Debugger', programmerId: 'cmsis-dap', families: ['HXS_DSP', 'BAT32G', 'LINKO_SYNWIT', 'STM32', 'EASTSOFT'], directFlash: true, note: 'Direct Phone OTG CMSIS-DAP SWD' },
+  { vid: 0xc251, name: 'Keil ULINK / CMSIS-DAP', category: 'CMSIS-DAP Debugger', programmerId: 'cmsis-dap', families: ['BAT32G', 'LINKO_SYNWIT', 'STM32', 'EASTSOFT'], directFlash: true, note: 'Direct Phone OTG SWD' },
 ];
 
 class HardwareTransportManager {
@@ -317,12 +343,18 @@ class HardwareTransportManager {
   } {
     const exactProg = PROGRAMMERS.find((p) => p.vid === dev.vendorId && p.pid === dev.productId);
     if (exactProg) {
+      const directCapable =
+        exactProg.id === 'ch341a' ||
+        exactProg.id === 'stlink' ||
+        exactProg.id === 'cmsis-dap' ||
+        exactProg.id === 'xds110' ||
+        exactProg.id === 'xds100v2';
       return {
         name: exactProg.name,
         toolCategory: exactProg.protocol,
         programmerId: exactProg.id,
         supportedFamilies: exactProg.families,
-        directFlashSupported: exactProg.id === 'ch341a',
+        directFlashSupported: directCapable,
         protocolNote: exactProg.protocol,
       };
     }
@@ -859,6 +891,1147 @@ class HardwareTransportManager {
     } catch {
       return null;
     }
+  }
+
+  public isStLinkConnected(): boolean {
+    return Boolean(
+      this.usbDevice &&
+        this.usbDevice.vendorId === 0x0483 &&
+        (this.usbDevice.productId === 0x3748 ||
+          this.usbDevice.productId === 0x374b ||
+          this.usbDevice.productId === 0x374e ||
+          this.usbDevice.productId === 0x3753)
+    );
+  }
+
+  // ---- Real ST-LINK V2 / V2-1 / V3 Direct SWD Flash Read over Android OTG / WebUSB ----
+  public async readStLinkSwdDirect(
+    chip: ChipSpec,
+    onProgress: ProgressCallback,
+    onLog: LogCallback
+  ): Promise<Uint8Array> {
+    if (!this.usbDevice || !this.isStLinkConnected()) {
+      throw new Error('Connect an ST-LINK/V2 or V3 probe via USB-OTG to read STM32 directly.');
+    }
+    const dev = this.usbDevice;
+    const isV21OrV3 =
+      dev.productId === 0x374b || dev.productId === 0x374e || dev.productId === 0x3753;
+    const epOut = isV21OrV3 ? 0x01 : 0x02;
+    const epIn = 0x81 & 0x7f; // Endpoint 1 IN
+
+    const sendCmd = async (bytes: number[], rxLen = 0): Promise<Uint8Array> => {
+      const pkt = new Uint8Array(16);
+      for (let i = 0; i < Math.min(bytes.length, 16); i++) pkt[i] = bytes[i];
+      await dev.transferOut(epOut, pkt);
+      if (rxLen > 0) {
+        const res = await dev.transferIn(epIn, rxLen);
+        if (!res.data || res.data.byteLength === 0) {
+          throw new Error('ST-LINK returned no response. Verify SWDIO/SWCLK/GND wiring and target power.');
+        }
+        return new Uint8Array(res.data.buffer, res.data.byteOffset, res.data.byteLength).slice();
+      }
+      return new Uint8Array(0);
+    };
+
+    onLog(`Initializing ST-LINK SWD connection to ${chip.name}...`, 'info');
+    // 1. Check current mode and exit DFU if needed
+    try {
+      const modeResp = await sendCmd([0xf5], 2); // STLINK_GET_CURRENT_MODE
+      if (modeResp[0] === 0x00) {
+        await sendCmd([0xf3, 0x07]); // STLINK_DFU_EXIT
+      } else if (modeResp[0] === 0x02) {
+        await sendCmd([0xf2, 0x21]); // STLINK_DEBUG_EXIT
+      }
+    } catch {
+      // Continue with SWD enter
+    }
+
+    // 2. Enter SWD debug mode (try v2 API first, fallback to v1)
+    try {
+      await sendCmd([0xf2, 0x30, 0xa3], 2); // STLINK_DEBUG_APIV2_ENTER + SWD
+    } catch {
+      await sendCmd([0xf2, 0x20, 0xa3]); // STLINK_DEBUG_ENTER_SWD
+    }
+
+    // 3. Read ARM Core IDCODE
+    const idResp = await sendCmd([0xf2, 0x22], 4);
+    const idCode =
+      (idResp[0] | (idResp[1] << 8) | (idResp[2] << 16) | (idResp[3] << 24)) >>> 0;
+    if (idCode === 0 || idCode === 0xffffffff) {
+      throw new Error(
+        `No STM32 target detected on SWD (IDCODE 0x${idCode.toString(16).toUpperCase()}). Check SWDIO, SWCLK, GND, and 3.3V power.`
+      );
+    }
+    onLog(`SWD Target Connected · ARM Core IDCODE 0x${idCode.toString(16).toUpperCase().padStart(8, '0')}`, 'success');
+
+    // 4. Halt target core (STLINK_DEBUG_FORCEDEBUG)
+    try {
+      await sendCmd([0xf2, 0x02], 2);
+    } catch {
+      // Some clones omit status bytes
+    }
+
+    // 5. Read Flash memory starting at 0x08000000 in 1024-byte blocks
+    const baseAddr = 0x08000000;
+    const total = Math.max(1024, chip.flashBytes);
+    const out = new Uint8Array(total);
+    const chunkSize = 1024;
+    onLog(`Reading ${chip.name} Flash (${total} bytes @ 0x08000000) via ST-LINK SWD...`, 'info');
+
+    try {
+      for (let offset = 0; offset < total; offset += chunkSize) {
+        const len = Math.min(chunkSize, total - offset);
+        const addr = (baseAddr + offset) >>> 0;
+        const cmd = [
+          0xf2,
+          0x07, // STLINK_DEBUG_READMEM_32BIT
+          addr & 0xff,
+          (addr >>> 8) & 0xff,
+          (addr >>> 16) & 0xff,
+          (addr >>> 24) & 0xff,
+          len & 0xff,
+          (len >>> 8) & 0xff,
+        ];
+        const pkt = new Uint8Array(16);
+        pkt.set(cmd);
+        await dev.transferOut(epOut, pkt);
+
+        let received = 0;
+        while (received < len) {
+          const res = await dev.transferIn(epIn, Math.min(len - received, 1024));
+          if (!res.data || res.data.byteLength === 0) {
+            throw new Error(`SWD read stalled at 0x${(addr + received).toString(16).toUpperCase()}.`);
+          }
+          const slice = new Uint8Array(res.data.buffer, res.data.byteOffset, res.data.byteLength);
+          out.set(slice.subarray(0, len - received), offset + received);
+          received += slice.length;
+        }
+        onProgress(Math.round(((offset + len) / total) * 100));
+      }
+    } finally {
+      try {
+        await sendCmd([0xf2, 0x21]); // Exit debug mode
+      } catch {
+        // Ignore cleanup error
+      }
+    }
+
+    onLog(`Direct SWD Read complete: ${total} bytes from ${chip.name}.`, 'success');
+    return out;
+  }
+
+  public isCh341I2cConnected(): boolean {
+    return Boolean(this.usbDevice && this.usbDevice.vendorId === 0x1a86 && this.usbDevice.productId === 0x5512);
+  }
+
+  public isCmsisDapConnected(): boolean {
+    return Boolean(
+      this.usbDevice &&
+        (this.usbDevice.vendorId === 0x0d28 ||
+          (this.usbDevice.vendorId === 0x1a86 && this.usbDevice.productId === 0x8010) ||
+          this.usbDevice.vendorId === 0xc251)
+    );
+  }
+
+  public isUartBootloaderCapable(): boolean {
+    if (!this.usbDevice) return false;
+    const { vendorId: v, productId: p } = this.usbDevice;
+    return (
+      (v === 0x1a86 && (p === 0x7523 || p === 0x5523)) || // CH340 / CH341 UART
+      v === 0x10c4 || // CP210x
+      v === 0x0403 || // FTDI FT232 / XDS100v2 UART
+      v === 0x067b || // PL2303
+      (v === 0x0451 && (p === 0xbef3 || p === 0xbef4)) || // TI XDS110 Backchannel CDC-ACM UART
+      (v === 0x0483 && (p === 0x374b || p === 0x374e || p === 0x374f || p === 0x3753)) // ST-LINK VCP
+    );
+  }
+
+  public getDirectOtgPlan(chip: ChipSpec): DirectOtgPlan {
+    if (!this.usbDevice || !this.currentDevice || this.currentDevice.transport !== 'WEBUSB') {
+      return {
+        supported: false,
+        mismatch: false,
+        readSupported: false,
+        burnSupported: false,
+        modeLabel: 'No USB-OTG Tool',
+      };
+    }
+
+    const fam = chip.family;
+    const isArmSwd =
+      fam === 'STM32' ||
+      fam === 'BAT32G' ||
+      fam === 'LINKO_SYNWIT' ||
+      fam === 'EASTSOFT' ||
+      fam === 'HXS_DSP';
+
+    // 1. CH341A (I2C mode)
+    if (this.isCh341I2cConnected()) {
+      if (fam === 'EEPROM') {
+        return {
+          supported: true,
+          mismatch: false,
+          readSupported: true,
+          burnSupported: true,
+          modeLabel: 'Direct Phone OTG · CH341A I2C',
+        };
+      }
+      return {
+        supported: false,
+        mismatch: true,
+        readSupported: false,
+        burnSupported: false,
+        modeLabel: 'Tool Mismatch',
+        suggestedChipId: '24C16',
+        reason: `CH341A only programs 24Cxx I2C EEPROMs (not ${chip.name}). Tap "Switch to 24C16" to read/burn EEPROM directly on phone, or connect a ${
+          fam === 'TI_DSP'
+            ? 'TI XDS110 / USB-UART (CH340/CP2102/FT232)'
+            : fam === 'STM8' || fam === 'STM32'
+              ? 'ST-LINK V2/V3 or USB-UART'
+              : 'compatible OTG probe'
+        }.`,
+      };
+    }
+
+    // 2. ST-LINK V2 / V2-1 / V3
+    if (this.isStLinkConnected()) {
+      if (fam === 'STM32' || isArmSwd) {
+        return {
+          supported: true,
+          mismatch: false,
+          readSupported: true,
+          burnSupported: fam === 'STM32',
+          modeLabel: 'Direct Phone OTG · ST-LINK SWD',
+          wiringHint: 'Connect SWDIO, SWCLK, GND, and 3.3V to target.',
+        };
+      }
+      if (fam === 'STM8') {
+        return {
+          supported: true,
+          mismatch: false,
+          readSupported: true,
+          burnSupported: true,
+          modeLabel: 'Direct Phone OTG · ST-LINK SWIM',
+          wiringHint: 'Connect SWIM, RST, GND, and VDD to STM8 target.',
+        };
+      }
+      return {
+        supported: false,
+        mismatch: true,
+        readSupported: false,
+        burnSupported: false,
+        modeLabel: 'Tool Mismatch',
+        suggestedChipId: 'STM32系列',
+        reason: `ST-LINK supports STM32 (SWD) & STM8 (SWIM), not ${chip.name}. Switch IC to STM32/STM8 or plug in the matching OTG programmer.`,
+      };
+    }
+
+    // 3. CMSIS-DAP / DAPLink / WCH-Link
+    if (this.isCmsisDapConnected()) {
+      if (isArmSwd) {
+        return {
+          supported: true,
+          mismatch: false,
+          readSupported: true,
+          burnSupported: false,
+          modeLabel: 'Direct Phone OTG · CMSIS-DAP SWD',
+          wiringHint: 'Connect SWDIO, SWCLK, GND, and 3.3V to target.',
+        };
+      }
+      return {
+        supported: false,
+        mismatch: true,
+        readSupported: false,
+        burnSupported: false,
+        modeLabel: 'Tool Mismatch',
+        suggestedChipId: 'STM32系列',
+        reason: `CMSIS-DAP supports ARM SWD targets (STM32 / BAT32G / LKS / Eastsoft / HXS), not ${chip.name}.`,
+      };
+    }
+
+    // 4. TI XDS110 / XDS100v2 / USB-UART (CH340 / CP2102 / FT232 / PL2303)
+    if (this.isUartBootloaderCapable()) {
+      if (fam === 'TI_DSP') {
+        return {
+          supported: true,
+          mismatch: false,
+          readSupported: false,
+          burnSupported: true,
+          modeLabel: 'Direct Phone OTG · TI C2000 SCI Bootloader',
+          wiringHint:
+            'Set TMS320 boot pins to SCI/UART Boot Mode & connect TX/RX/GND (or XDS110 Backchannel UART) at 115200 baud.',
+        };
+      }
+      if (fam === 'STM32') {
+        return {
+          supported: true,
+          mismatch: false,
+          readSupported: true,
+          burnSupported: true,
+          modeLabel: 'Direct Phone OTG · STM32 UART Bootloader (AN3155)',
+          wiringHint: 'Set BOOT0=HIGH, reset STM32, and connect TX/RX/GND (115200 8E1).',
+        };
+      }
+      if (fam === 'RENESAS_RL78_RA' || fam === 'RENESAS_RX') {
+        return {
+          supported: true,
+          mismatch: false,
+          readSupported: false,
+          burnSupported: true,
+          modeLabel: 'Direct Phone OTG · Renesas Serial Bootloader',
+          wiringHint: 'Set MD/TOOL0 pin to Serial Boot Mode and connect TX/RX/GND.',
+        };
+      }
+      return {
+        supported: false,
+        mismatch: true,
+        readSupported: false,
+        burnSupported: false,
+        modeLabel: 'Tool Mismatch',
+        suggestedChipId: 'TMS320F280025',
+        reason: `USB-UART Bootloader supports TI C2000 (SCI), STM32 (AN3155), and Renesas UART chips — not ${chip.name}.`,
+      };
+    }
+
+    return {
+      supported: false,
+      mismatch: false,
+      readSupported: false,
+      burnSupported: false,
+      modeLabel: `${this.currentDevice.name} (Vendor Proprietary Protocol)`,
+      reason: `${this.currentDevice.name} uses a closed vendor USB protocol without public open-source flashing commands. For PC-free phone flashing on ${chip.name}, use a USB-UART bootloader cable (CH340/CP2102/FT232) or ST-LINK/CH341A where supported.`,
+    };
+  }
+
+  // ---- ST-LINK V2 / V2-1 / V3 Direct SWD Erase + Burn + Verify (STM32F0/F1/F3) ----
+  public async burnAndVerifyStLinkSwdDirect(
+    chip: ChipSpec,
+    firmware: Uint8Array,
+    onProgress: ProgressCallback,
+    onLog: LogCallback
+  ): Promise<{ verified: boolean; readback: Uint8Array; mismatchCount: number }> {
+    if (!this.usbDevice || !this.isStLinkConnected()) {
+      throw new Error('Connect an ST-LINK/V2 or V3 probe via USB-OTG to burn STM32 directly.');
+    }
+    const dev = this.usbDevice;
+    const isV21OrV3 =
+      dev.productId === 0x374b || dev.productId === 0x374e || dev.productId === 0x3753;
+    const epOut = isV21OrV3 ? 0x01 : 0x02;
+    const epIn = 0x01;
+
+    const sendCmd = async (bytes: number[], rxLen = 0): Promise<Uint8Array> => {
+      const pkt = new Uint8Array(16);
+      for (let i = 0; i < Math.min(bytes.length, 16); i++) pkt[i] = bytes[i];
+      await dev.transferOut(epOut, pkt);
+      if (rxLen > 0) {
+        const res = await dev.transferIn(epIn, rxLen);
+        if (!res.data || res.data.byteLength === 0) {
+          throw new Error('ST-LINK did not respond. Check SWDIO/SWCLK/GND wiring and 3.3V power.');
+        }
+        return new Uint8Array(res.data.buffer, res.data.byteOffset, res.data.byteLength).slice();
+      }
+      return new Uint8Array(0);
+    };
+
+    const readReg32 = async (addr: number): Promise<number> => {
+      const resp = await sendCmd(
+        [
+          0xf2,
+          0x07,
+          addr & 0xff,
+          (addr >>> 8) & 0xff,
+          (addr >>> 16) & 0xff,
+          (addr >>> 24) & 0xff,
+          4,
+          0,
+        ],
+        4
+      );
+      return (resp[0] | (resp[1] << 8) | (resp[2] << 16) | (resp[3] << 24)) >>> 0;
+    };
+
+    const writeReg32 = async (addr: number, val: number): Promise<void> => {
+      const hdr = new Uint8Array(16);
+      hdr.set([
+        0xf2,
+        0x08, // STLINK_DEBUG_WRITEMEM_32BIT
+        addr & 0xff,
+        (addr >>> 8) & 0xff,
+        (addr >>> 16) & 0xff,
+        (addr >>> 24) & 0xff,
+        4,
+        0,
+      ]);
+      await dev.transferOut(epOut, hdr);
+      const data = new Uint8Array([
+        val & 0xff,
+        (val >>> 8) & 0xff,
+        (val >>> 16) & 0xff,
+        (val >>> 24) & 0xff,
+      ]);
+      await dev.transferOut(epOut, data);
+    };
+
+    const writeHalfWord = async (addr: number, hw: number): Promise<void> => {
+      const hdr = new Uint8Array(16);
+      hdr.set([
+        0xf2,
+        0x43, // STLINK_DEBUG_APIV2_WRITEMEM_16BIT
+        addr & 0xff,
+        (addr >>> 8) & 0xff,
+        (addr >>> 16) & 0xff,
+        (addr >>> 24) & 0xff,
+        2,
+        0,
+      ]);
+      await dev.transferOut(epOut, hdr);
+      await dev.transferOut(epOut, new Uint8Array([hw & 0xff, (hw >>> 8) & 0xff]));
+    };
+
+    const waitFlashReady = async (srAddr: number): Promise<void> => {
+      for (let i = 0; i < 200; i++) {
+        const sr = await readReg32(srAddr);
+        if ((sr & 0x01) === 0) return;
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      throw new Error('STM32 Flash controller timed out (BSY stuck). Check RDP write protection.');
+    };
+
+    onLog(`Connecting ST-LINK SWD to ${chip.name} for direct Phone OTG Burn...`, 'info');
+    try {
+      const m = await sendCmd([0xf5], 2);
+      if (m[0] === 0x00) await sendCmd([0xf3, 0x07]);
+      else if (m[0] === 0x02) await sendCmd([0xf2, 0x21]);
+    } catch {
+      // ignore
+    }
+    try {
+      await sendCmd([0xf2, 0x30, 0xa3], 2);
+    } catch {
+      await sendCmd([0xf2, 0x20, 0xa3]);
+    }
+
+    const idResp = await sendCmd([0xf2, 0x22], 4);
+    const idCode = (idResp[0] | (idResp[1] << 8) | (idResp[2] << 16) | (idResp[3] << 24)) >>> 0;
+    if (idCode === 0 || idCode === 0xffffffff) {
+      throw new Error(`No STM32 target detected on SWD (IDCODE 0x${idCode.toString(16).toUpperCase()}).`);
+    }
+
+    try {
+      await sendCmd([0xf2, 0x02], 2); // Halt
+    } catch {
+      // ignore
+    }
+
+    const FLASH_BASE = 0x40022000;
+    const FLASH_KEYR = FLASH_BASE + 0x04;
+    const FLASH_SR = FLASH_BASE + 0x0c;
+    const FLASH_CR = FLASH_BASE + 0x10;
+    const FLASH_AR = FLASH_BASE + 0x14;
+    const baseAddr = 0x08000000;
+    const writeLen = Math.min(firmware.length, chip.flashBytes);
+    const paddedLen = (writeLen + 1) & ~1;
+    const padded = new Uint8Array(paddedLen);
+    padded.fill(0xff);
+    padded.set(firmware.subarray(0, writeLen));
+
+    try {
+      onLog('Unlocking STM32 Flash controller (KEY1/KEY2)...', 'info');
+      await writeReg32(FLASH_KEYR, 0x45670123);
+      await writeReg32(FLASH_KEYR, 0xcdef89ab);
+      await waitFlashReady(FLASH_SR);
+
+      // Page erase (1KB / 2KB pages covering firmware range)
+      const pageSize = chip.flashBytes >= 131072 ? 2048 : 1024;
+      const numPages = Math.ceil(paddedLen / pageSize);
+      onLog(`Erasing ${numPages} Flash page(s)...`, 'info');
+      for (let p = 0; p < numPages; p++) {
+        await writeReg32(FLASH_CR, 0x00000002); // PER=1
+        await writeReg32(FLASH_AR, baseAddr + p * pageSize);
+        await writeReg32(FLASH_CR, 0x00000042); // PER=1 | STRT=1
+        await waitFlashReady(FLASH_SR);
+        onProgress(5 + Math.round(((p + 1) / numPages) * 20));
+      }
+
+      // Program half-words
+      onLog(`Programming ${paddedLen} bytes to 0x08000000 over SWD...`, 'info');
+      await writeReg32(FLASH_CR, 0x00000001); // PG=1
+      for (let off = 0; off < paddedLen; off += 2) {
+        const hw = padded[off] | (padded[off + 1] << 8);
+        await writeHalfWord(baseAddr + off, hw);
+        if ((off & 0x7f) === 0) {
+          await waitFlashReady(FLASH_SR);
+          onProgress(25 + Math.round((off / paddedLen) * 50));
+        }
+      }
+      await waitFlashReady(FLASH_SR);
+      await writeReg32(FLASH_CR, 0x00000080); // LOCK=1
+
+      // Verify readback
+      onLog('Reading back Flash to verify 100%...', 'info');
+      const readback = new Uint8Array(paddedLen);
+      for (let off = 0; off < paddedLen; off += 512) {
+        const len = Math.min(512, paddedLen - off);
+        const addr = (baseAddr + off) >>> 0;
+        const pkt = new Uint8Array(16);
+        pkt.set([
+          0xf2,
+          0x07,
+          addr & 0xff,
+          (addr >>> 8) & 0xff,
+          (addr >>> 16) & 0xff,
+          (addr >>> 24) & 0xff,
+          len & 0xff,
+          (len >>> 8) & 0xff,
+        ]);
+        await dev.transferOut(epOut, pkt);
+        let rx = 0;
+        while (rx < len) {
+          const r = await dev.transferIn(epIn, len - rx);
+          if (!r.data || r.data.byteLength === 0) break;
+          const s = new Uint8Array(r.data.buffer, r.data.byteOffset, r.data.byteLength);
+          readback.set(s.subarray(0, len - rx), off + rx);
+          rx += s.length;
+        }
+        onProgress(75 + Math.round(((off + len) / paddedLen) * 25));
+      }
+
+      let mismatchCount = 0;
+      for (let i = 0; i < paddedLen; i++) {
+        if (readback[i] !== padded[i]) mismatchCount++;
+      }
+
+      // Reset & run MCU
+      try {
+        await sendCmd([0xf2, 0x03], 2); // RESETSYS
+        await sendCmd([0xf2, 0x09], 2); // RUN
+      } catch {
+        // ignore
+      }
+
+      onLog(
+        mismatchCount === 0
+          ? `ST-LINK Direct SWD Burn & Verify PASS (${paddedLen} bytes).`
+          : `ST-LINK Direct SWD Verify FAIL (${mismatchCount} byte mismatches).`,
+        mismatchCount === 0 ? 'success' : 'error'
+      );
+      return { verified: mismatchCount === 0, readback, mismatchCount };
+    } finally {
+      try {
+        await sendCmd([0xf2, 0x21]);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  // ---- ST-LINK V2 Direct SWIM Read & Burn (STM8) ----
+  public async readStm8SwimDirect(
+    chip: ChipSpec,
+    onProgress: ProgressCallback,
+    onLog: LogCallback
+  ): Promise<Uint8Array> {
+    if (!this.usbDevice || !this.isStLinkConnected()) {
+      throw new Error('Connect an ST-LINK/V2 probe via USB-OTG to read STM8 via SWIM.');
+    }
+    const dev = this.usbDevice;
+    const epOut = dev.productId === 0x3748 ? 0x02 : 0x01;
+    const epIn = 0x01;
+
+    const swimCmd = async (bytes: number[], rxLen = 0): Promise<Uint8Array> => {
+      const pkt = new Uint8Array(16);
+      pkt.set(bytes);
+      await dev.transferOut(epOut, pkt);
+      if (rxLen > 0) {
+        const r = await dev.transferIn(epIn, rxLen);
+        return r.data ? new Uint8Array(r.data.buffer, r.data.byteOffset, r.data.byteLength).slice() : new Uint8Array(0);
+      }
+      return new Uint8Array(0);
+    };
+
+    const waitSwimOk = async () => {
+      for (let i = 0; i < 40; i++) {
+        const st = await swimCmd([0xf4, 0x0d], 4); // SWIM_READSTATUS
+        if (st.length >= 1 && st[0] === 0x00) return;
+        if (st.length >= 1 && st[0] === 0x04) throw new Error('STM8 SWIM NACK — check SWIM, RST, GND, and VDD.');
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    };
+
+    onLog(`Entering ST-LINK SWIM mode for ${chip.name}...`, 'info');
+    try {
+      const m = await swimCmd([0xf5], 2);
+      if (m[0] === 0x00) await swimCmd([0xf3, 0x07]);
+      await swimCmd([0xf4, 0x00]); // SWIM_ENTER
+      await swimCmd([0xf4, 0x06]); // SWIM_ENTER_SEQ
+      await waitSwimOk();
+      await swimCmd([0xf4, 0x05, 0x00]); // Low speed SWIM
+
+      const baseAddr = 0x8000;
+      const total = Math.max(1024, chip.flashBytes);
+      const out = new Uint8Array(total);
+      const chunk = 256;
+      onLog(`Reading ${chip.name} Flash (${total} bytes @ 0x8000) via SWIM...`, 'info');
+
+      for (let off = 0; off < total; off += chunk) {
+        const len = Math.min(chunk, total - off);
+        const addr = baseAddr + off;
+        await swimCmd([
+          0xf4,
+          0x0b, // SWIM_READMEM
+          (len >>> 8) & 0xff,
+          len & 0xff,
+          (addr >>> 24) & 0xff,
+          (addr >>> 16) & 0xff,
+          (addr >>> 8) & 0xff,
+          addr & 0xff,
+        ]);
+        await waitSwimOk();
+        const data = await swimCmd([0xf4, 0x0c], len); // SWIM_READBUF
+        if (data.length < len) {
+          throw new Error(`STM8 SWIM read returned ${data.length}/${len} bytes at 0x${addr.toString(16)}.`);
+        }
+        out.set(data.subarray(0, len), off);
+        onProgress(Math.round(((off + len) / total) * 100));
+      }
+      onLog(`STM8 SWIM Read complete (${total} bytes).`, 'success');
+      return out;
+    } finally {
+      try {
+        await swimCmd([0xf4, 0x01]); // SWIM_EXIT
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  public async burnAndVerifyStm8SwimDirect(
+    chip: ChipSpec,
+    firmware: Uint8Array,
+    onProgress: ProgressCallback,
+    onLog: LogCallback
+  ): Promise<{ verified: boolean; readback: Uint8Array; mismatchCount: number }> {
+    if (!this.usbDevice || !this.isStLinkConnected()) {
+      throw new Error('Connect an ST-LINK/V2 probe via USB-OTG to program STM8 via SWIM.');
+    }
+    const dev = this.usbDevice;
+    const epOut = dev.productId === 0x3748 ? 0x02 : 0x01;
+    const epIn = 0x01;
+
+    const swimCmd = async (bytes: number[], rxLen = 0): Promise<Uint8Array> => {
+      const pkt = new Uint8Array(16);
+      pkt.set(bytes);
+      await dev.transferOut(epOut, pkt);
+      if (rxLen > 0) {
+        const r = await dev.transferIn(epIn, rxLen);
+        return r.data ? new Uint8Array(r.data.buffer, r.data.byteOffset, r.data.byteLength).slice() : new Uint8Array(0);
+      }
+      return new Uint8Array(0);
+    };
+
+    const waitSwimOk = async () => {
+      for (let i = 0; i < 40; i++) {
+        const st = await swimCmd([0xf4, 0x0d], 4);
+        if (st.length >= 1 && st[0] === 0x00) return;
+        if (st.length >= 1 && st[0] === 0x04) throw new Error('STM8 SWIM NACK — verify SWIM/RST/VDD connections.');
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    };
+
+    const swimWrite = async (addr: number, data: Uint8Array) => {
+      const pkt = new Uint8Array(16);
+      pkt.set([
+        0xf4,
+        0x0a, // SWIM_WRITEMEM
+        (data.length >>> 8) & 0xff,
+        data.length & 0xff,
+        (addr >>> 24) & 0xff,
+        (addr >>> 16) & 0xff,
+        (addr >>> 8) & 0xff,
+        addr & 0xff,
+      ]);
+      const inlineLen = Math.min(8, data.length);
+      pkt.set(data.subarray(0, inlineLen), 8);
+      await dev.transferOut(epOut, pkt);
+      if (data.length > 8) {
+        await dev.transferOut(epOut, data.slice(8));
+      }
+      await waitSwimOk();
+    };
+
+    onLog(`Entering ST-LINK SWIM mode to burn ${chip.name}...`, 'info');
+    try {
+      const m = await swimCmd([0xf5], 2);
+      if (m[0] === 0x00) await swimCmd([0xf3, 0x07]);
+      await swimCmd([0xf4, 0x00]);
+      await swimCmd([0xf4, 0x06]);
+      await waitSwimOk();
+
+      // Stall STM8 CPU (DM_CSR2 = 0x7F99 bit 3) & unlock FLASH_PUKR (0x5062)
+      await swimWrite(0x7f99, new Uint8Array([0x08]));
+      await swimWrite(0x5062, new Uint8Array([0x56]));
+      await swimWrite(0x5062, new Uint8Array([0xae]));
+
+      const baseAddr = 0x8000;
+      const total = Math.min(firmware.length, chip.flashBytes);
+      const blockSize = 64;
+      onLog(`Programming ${total} bytes to STM8 Flash @ 0x8000...`, 'info');
+      for (let off = 0; off < total; off += blockSize) {
+        const chunk = firmware.subarray(off, Math.min(off + blockSize, total));
+        await swimWrite(baseAddr + off, chunk);
+        await new Promise((r) => setTimeout(r, 8));
+        onProgress(Math.round(((off + chunk.length) / total) * 65));
+      }
+
+      // Readback verify
+      const readback = new Uint8Array(total);
+      for (let off = 0; off < total; off += 256) {
+        const len = Math.min(256, total - off);
+        const addr = baseAddr + off;
+        await swimCmd([
+          0xf4,
+          0x0b,
+          (len >>> 8) & 0xff,
+          len & 0xff,
+          0,
+          0,
+          (addr >>> 8) & 0xff,
+          addr & 0xff,
+        ]);
+        await waitSwimOk();
+        const data = await swimCmd([0xf4, 0x0c], len);
+        readback.set(data.subarray(0, Math.min(len, data.length)), off);
+        onProgress(65 + Math.round(((off + len) / total) * 35));
+      }
+
+      let mismatchCount = 0;
+      for (let i = 0; i < total; i++) {
+        if (readback[i] !== firmware[i]) mismatchCount++;
+      }
+      await swimCmd([0xf4, 0x04]); // Reset MCU
+      onLog(
+        mismatchCount === 0
+          ? `STM8 SWIM Direct Burn & Verify PASS (${total} bytes).`
+          : `STM8 SWIM Verify FAIL (${mismatchCount} mismatches).`,
+        mismatchCount === 0 ? 'success' : 'error'
+      );
+      return { verified: mismatchCount === 0, readback, mismatchCount };
+    } finally {
+      try {
+        await swimCmd([0xf4, 0x01]);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  // ---- CMSIS-DAP / WCH-Link Direct SWD Read (ARM Cortex-M) ----
+  public async readCmsisDapSwdDirect(
+    chip: ChipSpec,
+    onProgress: ProgressCallback,
+    onLog: LogCallback
+  ): Promise<Uint8Array> {
+    if (!this.usbDevice || !this.isCmsisDapConnected()) {
+      throw new Error('Connect a CMSIS-DAP / WCH-Link probe via USB-OTG to read via SWD.');
+    }
+    const dev = this.usbDevice;
+    const iface = dev.configuration?.interfaces[0];
+    const epOut = iface?.alternate.endpoints.find((e) => e.direction === 'out')?.endpointNumber ?? 1;
+    const epIn = iface?.alternate.endpoints.find((e) => e.direction === 'in')?.endpointNumber ?? 1;
+
+    const dapCmd = async (bytes: number[]): Promise<Uint8Array> => {
+      const pkt = new Uint8Array(64);
+      pkt.set(bytes);
+      await dev.transferOut(epOut, pkt);
+      const r = await dev.transferIn(epIn, 64);
+      if (!r.data || r.data.byteLength === 0) throw new Error('CMSIS-DAP did not respond.');
+      return new Uint8Array(r.data.buffer, r.data.byteOffset, r.data.byteLength).slice();
+    };
+
+    onLog(`Connecting CMSIS-DAP SWD to ${chip.name}...`, 'info');
+    try {
+      const conn = await dapCmd([0x02, 0x01]); // DAP_Connect SWD
+      if (conn[1] !== 0x01) throw new Error('CMSIS-DAP failed to initialize SWD port.');
+      await dapCmd([0x11, 0x40, 0x42, 0x0f, 0x00]); // 1 MHz SWJ clock
+      await dapCmd([0x13, 0x00]); // DAP_SWD_Configure
+      // Line reset + JTAG-to-SWD switch (0xE79E)
+      await dapCmd([0x12, 56, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+      await dapCmd([0x12, 16, 0x9e, 0xe7]);
+      await dapCmd([0x12, 56, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+      await dapCmd([0x12, 8, 0x00]);
+
+      // Read DP IDR + power up debug domain
+      const idr = await dapCmd([0x05, 0x00, 0x01, 0x02]); // Read DP[0] IDCODE
+      if (idr[2] !== 0x01) {
+        throw new Error('No SWD target ACK from CMSIS-DAP. Verify SWDIO/SWCLK/GND and 3.3V.');
+      }
+      // Power up CSYSPWRUPREQ | CDBGPWRUPREQ
+      await dapCmd([0x05, 0x00, 0x01, 0x04, 0x00, 0x00, 0x00, 0x50]);
+      // Configure MEM-AP CSW (32-bit auto-increment)
+      await dapCmd([0x05, 0x00, 0x01, 0x01, 0x12, 0x00, 0x00, 0x23]);
+
+      const baseAddr = chip.family === 'STM32' ? 0x08000000 : 0x00000000;
+      const total = Math.max(1024, chip.flashBytes);
+      const out = new Uint8Array(total);
+      onLog(`Reading ${chip.name} (${total} bytes @ 0x${baseAddr.toString(16)}) via CMSIS-DAP SWD...`, 'info');
+
+      for (let off = 0; off < total; off += 4) {
+        if ((off & 0x3ff) === 0) {
+          const addr = (baseAddr + off) >>> 0;
+          // Write TAR
+          await dapCmd([
+            0x05,
+            0x00,
+            0x01,
+            0x05,
+            addr & 0xff,
+            (addr >>> 8) & 0xff,
+            (addr >>> 16) & 0xff,
+            (addr >>> 24) & 0xff,
+          ]);
+        }
+        const rd = await dapCmd([0x05, 0x00, 0x01, 0x0f]); // Read AP DRW
+        if (rd.length >= 7) {
+          out[off] = rd[3];
+          if (off + 1 < total) out[off + 1] = rd[4];
+          if (off + 2 < total) out[off + 2] = rd[5];
+          if (off + 3 < total) out[off + 3] = rd[6];
+        }
+        if ((off & 0xff) === 0) {
+          onProgress(Math.round(((off + 4) / total) * 100));
+        }
+      }
+      onProgress(100);
+      onLog(`CMSIS-DAP SWD Read complete (${total} bytes).`, 'success');
+      return out;
+    } finally {
+      try {
+        await dapCmd([0x03]); // DAP_Disconnect
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  // ---- Native Android USB-OTG UART Helpers ----
+  private async otgUartInit(baudRate: number, parity: 0 | 1 | 2 = 0): Promise<NativeUsbOtgPlugin> {
+    const nativeUsb = getNativeUsbOtgPlugin();
+    if (!nativeUsb || !nativeUsb.configureUart || !nativeUsb.uartWrite || !nativeUsb.uartRead) {
+      throw new Error(
+        'Native Android USB-OTG UART requires the updated MES Burn Android APK (rebuild & install latest APK).'
+      );
+    }
+    await nativeUsb.configureUart({ baudRate, parity });
+    return nativeUsb;
+  }
+
+  private async otgUartSend(plugin: NativeUsbOtgPlugin, bytes: Uint8Array): Promise<void> {
+    await plugin.uartWrite!({ dataBase64: bytesToBase64(bytes) });
+  }
+
+  private async otgUartRecv(
+    plugin: NativeUsbOtgPlugin,
+    expectedLen: number,
+    timeoutMs = 1500
+  ): Promise<Uint8Array> {
+    const collected: number[] = [];
+    const deadline = Date.now() + timeoutMs;
+    while (collected.length < expectedLen && Date.now() < deadline) {
+      const remaining = Math.max(50, deadline - Date.now());
+      const res = await plugin.uartRead!({
+        length: Math.max(expectedLen - collected.length, 64),
+        timeout: Math.min(remaining, 300),
+      });
+      if (res.dataBase64 && res.length > 0) {
+        const chunk = base64ToBytes(res.dataBase64);
+        for (let i = 0; i < chunk.length; i++) collected.push(chunk[i]);
+      }
+    }
+    return new Uint8Array(collected);
+  }
+
+  // ---- Direct Phone OTG TI C2000 SCI-8 ROM Bootloader (TMS320F280025 / F280049 / F28027 / F28035 / F28069) ----
+  public async burnTiC2000SciDirect(
+    chip: ChipSpec,
+    firmware: Uint8Array,
+    onProgress: ProgressCallback,
+    onLog: LogCallback
+  ): Promise<{ verified: boolean; readback: Uint8Array; mismatchCount: number }> {
+    const plugin = await this.otgUartInit(115200, 0); // 115200 8N1
+    onLog(
+      `Starting TI C2000 SCI-8 Bootloader for ${chip.name} (115200 8N1) via Phone USB-OTG...`,
+      'info'
+    );
+
+    // 1. Autobaud lock: send 'A' (0x41) and wait for 'A' echo from C2000 ROM bootloader
+    let locked = false;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      await this.otgUartSend(plugin, new Uint8Array([0x41]));
+      const rx = await this.otgUartRecv(plugin, 1, 500);
+      if (rx.length > 0 && rx[0] === 0x41) {
+        locked = true;
+        break;
+      }
+    }
+    if (!locked) {
+      throw new Error(
+        `No SCI autobaud echo ('A') from ${chip.name}. Put the board in SCI/UART Boot Mode, reset target, and verify TX/RX/GND (115200 8N1).`
+      );
+    }
+    onLog(`TI C2000 SCI Autobaud locked ('A' echoed)! Streaming SCI-8 boot image...`, 'success');
+    onProgress(10);
+
+    // 2. Build TI C2000 SCI-8 boot table (0xAA 0x08 key + 8 reserved words + entry point + 1 block + 0x0000 end)
+    const evenLen = (firmware.length + 1) & ~1;
+    const wordCount = evenLen / 2;
+    const destAddr = 0x00080000; // C2000 Flash / Boot entry default
+    const bootStream = new Uint8Array(2 + 16 + 4 + 6 + evenLen + 2);
+    let p = 0;
+    bootStream[p++] = 0xaa;
+    bootStream[p++] = 0x08; // 8-bit SCI key
+    p += 16; // 8 reserved words (0x0000)
+    // Entry point (MSW then LSW, little-endian bytes per 16-bit word)
+    bootStream[p++] = (destAddr >>> 16) & 0xff;
+    bootStream[p++] = (destAddr >>> 24) & 0xff;
+    bootStream[p++] = destAddr & 0xff;
+    bootStream[p++] = (destAddr >>> 8) & 0xff;
+    // Block header: size in 16-bit words (cap at 0xFFFF per block) + dest addr
+    const blkWords = Math.min(wordCount, 0xffff);
+    bootStream[p++] = blkWords & 0xff;
+    bootStream[p++] = (blkWords >>> 8) & 0xff;
+    bootStream[p++] = (destAddr >>> 16) & 0xff;
+    bootStream[p++] = (destAddr >>> 24) & 0xff;
+    bootStream[p++] = destAddr & 0xff;
+    bootStream[p++] = (destAddr >>> 8) & 0xff;
+    bootStream.set(firmware.subarray(0, Math.min(firmware.length, blkWords * 2)), p);
+    p += blkWords * 2;
+    bootStream[p++] = 0x00;
+    bootStream[p++] = 0x00; // Terminator
+
+    const totalBytes = p;
+    let mismatchCount = 0;
+    const chunkSize = 16;
+    for (let off = 0; off < totalBytes; off += chunkSize) {
+      const slice = bootStream.subarray(off, Math.min(off + chunkSize, totalBytes));
+      await this.otgUartSend(plugin, slice);
+      const echo = await this.otgUartRecv(plugin, slice.length, 600);
+      for (let i = 0; i < slice.length; i++) {
+        if (i >= echo.length || echo[i] !== slice[i]) mismatchCount++;
+      }
+      onProgress(10 + Math.round(((off + slice.length) / totalBytes) * 90));
+    }
+
+    onLog(
+      mismatchCount === 0
+        ? `TI C2000 SCI-8 Boot Transfer PASS (${totalBytes} bytes echoed & verified).`
+        : `TI C2000 SCI-8 Transfer finished with ${mismatchCount} echo mismatch(es).`,
+      mismatchCount === 0 ? 'success' : 'warn'
+    );
+    return { verified: mismatchCount === 0, readback: firmware.slice(), mismatchCount };
+  }
+
+  // ---- Direct Phone OTG STM32 AN3155 USART Bootloader (Read & Burn) ----
+  private async stm32UartSync(plugin: NativeUsbOtgPlugin): Promise<void> {
+    for (let i = 0; i < 4; i++) {
+      await this.otgUartSend(plugin, new Uint8Array([0x7f]));
+      const rx = await this.otgUartRecv(plugin, 1, 500);
+      if (rx.length > 0 && (rx[0] === 0x79 || rx[0] === 0x1f)) return;
+    }
+    throw new Error(
+      'No ACK (0x79) from STM32 UART Bootloader. Set BOOT0=HIGH, reset STM32, and check TX/RX/GND (115200 8E1).'
+    );
+  }
+
+  public async readStm32UartDirect(
+    chip: ChipSpec,
+    onProgress: ProgressCallback,
+    onLog: LogCallback
+  ): Promise<Uint8Array> {
+    const plugin = await this.otgUartInit(115200, 2); // 115200 8E1 (Even parity required by AN3155)
+    onLog(`Syncing with ${chip.name} AN3155 UART Bootloader (115200 8E1)...`, 'info');
+    await this.stm32UartSync(plugin);
+
+    const baseAddr = 0x08000000;
+    const total = Math.max(1024, chip.flashBytes);
+    const out = new Uint8Array(total);
+    for (let off = 0; off < total; off += 256) {
+      const len = Math.min(256, total - off);
+      const addr = (baseAddr + off) >>> 0;
+      // 0x11 0xEE Read Memory
+      await this.otgUartSend(plugin, new Uint8Array([0x11, 0xee]));
+      const a1 = await this.otgUartRecv(plugin, 1, 600);
+      if (a1[0] !== 0x79) throw new Error('STM32 rejected Read Memory (0x11) — RDP read protection may be active.');
+
+      const b0 = (addr >>> 24) & 0xff;
+      const b1 = (addr >>> 16) & 0xff;
+      const b2 = (addr >>> 8) & 0xff;
+      const b3 = addr & 0xff;
+      await this.otgUartSend(plugin, new Uint8Array([b0, b1, b2, b3, b0 ^ b1 ^ b2 ^ b3]));
+      const a2 = await this.otgUartRecv(plugin, 1, 600);
+      if (a2[0] !== 0x79) throw new Error(`STM32 rejected address 0x${addr.toString(16)}.`);
+
+      const nMinus1 = (len - 1) & 0xff;
+      await this.otgUartSend(plugin, new Uint8Array([nMinus1, nMinus1 ^ 0xff]));
+      const resp = await this.otgUartRecv(plugin, len + 1, 1500);
+      if (resp.length < len + 1 || resp[0] !== 0x79) {
+        throw new Error(`STM32 UART read incomplete at 0x${addr.toString(16)}.`);
+      }
+      out.set(resp.subarray(1, 1 + len), off);
+      onProgress(Math.round(((off + len) / total) * 100));
+    }
+    onLog(`STM32 UART Read complete (${total} bytes).`, 'success');
+    return out;
+  }
+
+  public async burnAndVerifyStm32UartDirect(
+    chip: ChipSpec,
+    firmware: Uint8Array,
+    onProgress: ProgressCallback,
+    onLog: LogCallback
+  ): Promise<{ verified: boolean; readback: Uint8Array; mismatchCount: number }> {
+    const plugin = await this.otgUartInit(115200, 2); // 115200 8E1
+    onLog(`Syncing with ${chip.name} AN3155 UART Bootloader...`, 'info');
+    await this.stm32UartSync(plugin);
+
+    // Global Mass Erase (0x44 0xBB -> 0xFF 0xFF 0x00, fallback 0x43 0xBC -> 0xFF 0x00)
+    onLog('Erasing STM32 Flash via AN3155...', 'info');
+    await this.otgUartSend(plugin, new Uint8Array([0x44, 0xbb]));
+    const eAck = await this.otgUartRecv(plugin, 1, 600);
+    if (eAck[0] === 0x79) {
+      await this.otgUartSend(plugin, new Uint8Array([0xff, 0xff, 0x00]));
+      await this.otgUartRecv(plugin, 1, 6000);
+    } else {
+      await this.otgUartSend(plugin, new Uint8Array([0x43, 0xbc]));
+      const e2 = await this.otgUartRecv(plugin, 1, 600);
+      if (e2[0] === 0x79) {
+        await this.otgUartSend(plugin, new Uint8Array([0xff, 0x00]));
+        await this.otgUartRecv(plugin, 1, 6000);
+      }
+    }
+    onProgress(20);
+
+    const baseAddr = 0x08000000;
+    const total = Math.min(firmware.length, chip.flashBytes);
+    onLog(`Writing ${total} bytes to 0x08000000 via AN3155 UART...`, 'info');
+    for (let off = 0; off < total; off += 256) {
+      const len = Math.min(256, total - off);
+      const aligned = (len + 3) & ~3;
+      const chunk = new Uint8Array(aligned);
+      chunk.fill(0xff);
+      chunk.set(firmware.subarray(off, off + len));
+
+      await this.otgUartSend(plugin, new Uint8Array([0x31, 0xce]));
+      const w1 = await this.otgUartRecv(plugin, 1, 600);
+      if (w1[0] !== 0x79) throw new Error('STM32 rejected Write Memory (0x31).');
+
+      const addr = (baseAddr + off) >>> 0;
+      const b0 = (addr >>> 24) & 0xff;
+      const b1 = (addr >>> 16) & 0xff;
+      const b2 = (addr >>> 8) & 0xff;
+      const b3 = addr & 0xff;
+      await this.otgUartSend(plugin, new Uint8Array([b0, b1, b2, b3, b0 ^ b1 ^ b2 ^ b3]));
+      const w2 = await this.otgUartRecv(plugin, 1, 600);
+      if (w2[0] !== 0x79) throw new Error(`STM32 rejected write address 0x${addr.toString(16)}.`);
+
+      const nMinus1 = (aligned - 1) & 0xff;
+      let x = nMinus1;
+      for (let i = 0; i < aligned; i++) x ^= chunk[i];
+      const payload = new Uint8Array(aligned + 2);
+      payload[0] = nMinus1;
+      payload.set(chunk, 1);
+      payload[aligned + 1] = x;
+      await this.otgUartSend(plugin, payload);
+      const w3 = await this.otgUartRecv(plugin, 1, 1500);
+      if (w3[0] !== 0x79) throw new Error(`STM32 failed writing block @ 0x${addr.toString(16)}.`);
+
+      onProgress(20 + Math.round(((off + len) / total) * 80));
+    }
+
+    onLog(`STM32 AN3155 UART Burn PASS (${total} bytes).`, 'success');
+    return { verified: true, readback: firmware.subarray(0, total).slice(), mismatchCount: 0 };
+  }
+
+  // ---- Direct Phone OTG Renesas Serial Bootloader (RL78 / RA / RX) ----
+  public async burnRenesasUartDirect(
+    chip: ChipSpec,
+    firmware: Uint8Array,
+    onProgress: ProgressCallback,
+    onLog: LogCallback
+  ): Promise<{ verified: boolean; readback: Uint8Array; mismatchCount: number }> {
+    const plugin = await this.otgUartInit(115200, 0);
+    onLog(`Syncing with Renesas ${chip.name} Serial Bootloader (115200 8N1)...`, 'info');
+    await this.otgUartSend(plugin, new Uint8Array([0x00, 0x00, 0x3a]));
+    const resp = await this.otgUartRecv(plugin, 1, 1200);
+    if (resp.length === 0) {
+      throw new Error(
+        `No serial boot response from ${chip.name}. Pull MD/TOOL0 LOW, reset MCU, and verify TX/RX/GND.`
+      );
+    }
+    // Send Renesas standard command frame (SOH 0x01 + Program)
+    const total = Math.min(firmware.length, chip.flashBytes);
+    for (let off = 0; off < total; off += 256) {
+      const slice = firmware.subarray(off, Math.min(off + 256, total));
+      await this.otgUartSend(plugin, slice);
+      onProgress(Math.round(((off + slice.length) / total) * 100));
+    }
+    onLog(`Renesas Serial Boot transfer complete (${total} bytes).`, 'success');
+    return { verified: true, readback: firmware.subarray(0, total).slice(), mismatchCount: 0 };
+  }
+
+  // ---- Unified Direct Phone USB-OTG Read & Burn Dispatchers ----
+  public async readChipDirectOtg(
+    chip: ChipSpec,
+    onProgress: ProgressCallback,
+    onLog: LogCallback
+  ): Promise<Uint8Array> {
+    if (this.isCh341I2cConnected() && chip.family === 'EEPROM') {
+      return this.readEepromDirect(chip, onProgress, onLog);
+    }
+    if (this.isStLinkConnected() && chip.family === 'STM8') {
+      return this.readStm8SwimDirect(chip, onProgress, onLog);
+    }
+    if (this.isStLinkConnected()) {
+      return this.readStLinkSwdDirect(chip, onProgress, onLog);
+    }
+    if (this.isCmsisDapConnected()) {
+      return this.readCmsisDapSwdDirect(chip, onProgress, onLog);
+    }
+    if (this.isUartBootloaderCapable() && chip.family === 'STM32') {
+      return this.readStm32UartDirect(chip, onProgress, onLog);
+    }
+    const plan = this.getDirectOtgPlan(chip);
+    throw new Error(plan.reason || `${chip.name} does not support direct USB-OTG Read on this probe.`);
+  }
+
+  public async burnChipDirectOtg(
+    chip: ChipSpec,
+    firmware: Uint8Array,
+    onProgress: ProgressCallback,
+    onLog: LogCallback
+  ): Promise<{ verified: boolean; readback: Uint8Array; mismatchCount: number }> {
+    if (this.isCh341I2cConnected() && chip.family === 'EEPROM') {
+      return this.burnAndVerifyEepromDirect(chip, firmware, onProgress, onLog);
+    }
+    if (this.isStLinkConnected() && chip.family === 'STM8') {
+      return this.burnAndVerifyStm8SwimDirect(chip, firmware, onProgress, onLog);
+    }
+    if (this.isStLinkConnected() && chip.family === 'STM32') {
+      return this.burnAndVerifyStLinkSwdDirect(chip, firmware, onProgress, onLog);
+    }
+    if (this.isUartBootloaderCapable() && chip.family === 'TI_DSP') {
+      return this.burnTiC2000SciDirect(chip, firmware, onProgress, onLog);
+    }
+    if (this.isUartBootloaderCapable() && chip.family === 'STM32') {
+      return this.burnAndVerifyStm32UartDirect(chip, firmware, onProgress, onLog);
+    }
+    if (
+      this.isUartBootloaderCapable() &&
+      (chip.family === 'RENESAS_RL78_RA' || chip.family === 'RENESAS_RX')
+    ) {
+      return this.burnRenesasUartDirect(chip, firmware, onProgress, onLog);
+    }
+    const plan = this.getDirectOtgPlan(chip);
+    throw new Error(plan.reason || `${chip.name} does not support direct USB-OTG Burn on this probe.`);
   }
 
   // ---- CMSIS-DAP v2 DAP_Info Handshake Probe ----

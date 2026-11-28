@@ -1121,6 +1121,9 @@ public class NativeUsbPlugin extends Plugin {
     private UsbInterface activeInterface;
     private UsbEndpoint bulkOut;
     private UsbEndpoint bulkIn;
+    private UsbInterface uartInterface;
+    private UsbEndpoint uartOut;
+    private UsbEndpoint uartIn;
     private BroadcastReceiver pendingReceiver;
     private BroadcastReceiver hotplugReceiver;
 
@@ -1193,6 +1196,12 @@ public class NativeUsbPlugin extends Plugin {
     private synchronized void closeActive() {
         if (activeConnection != null) {
             try {
+                if (uartInterface != null && uartInterface != activeInterface) {
+                    activeConnection.releaseInterface(uartInterface);
+                }
+            } catch (Exception ignored) {
+            }
+            try {
                 if (activeInterface != null) {
                     activeConnection.releaseInterface(activeInterface);
                 }
@@ -1208,6 +1217,9 @@ public class NativeUsbPlugin extends Plugin {
         activeDevice = null;
         bulkOut = null;
         bulkIn = null;
+        uartInterface = null;
+        uartOut = null;
+        uartIn = null;
     }
 
     @PluginMethod
@@ -1431,6 +1443,217 @@ public class NativeUsbPlugin extends Plugin {
         JSObject ret = new JSObject();
         ret.put("dataBase64", Base64.encodeToString(trimmed, Base64.NO_WRAP));
         ret.put("length", res);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public synchronized void controlTransfer(PluginCall call) {
+        if (activeConnection == null) {
+            call.reject("No active USB-OTG connection.");
+            return;
+        }
+        int requestType = call.getInt("requestType", 0);
+        int request = call.getInt("request", 0);
+        int value = call.getInt("value", 0);
+        int index = call.getInt("index", 0);
+        int length = call.getInt("length", 0);
+        int timeout = call.getInt("timeout", 2000);
+        String b64 = call.getString("dataBase64", null);
+        byte[] buf = null;
+        if (b64 != null && !b64.isEmpty()) {
+            buf = Base64.decode(b64, Base64.DEFAULT);
+            length = buf.length;
+        } else if (length > 0) {
+            buf = new byte[Math.min(length, 4096)];
+            length = buf.length;
+        }
+        int res = activeConnection.controlTransfer(requestType, request, value, index, buf, length, timeout);
+        if (res < 0) {
+            call.reject("USB controlTransfer failed (code " + res + ").");
+            return;
+        }
+        JSObject ret = new JSObject();
+        ret.put("transferred", res);
+        if (buf != null && (requestType & UsbConstants.USB_DIR_IN) != 0) {
+            byte[] trimmed = new byte[Math.min(res, buf.length)];
+            System.arraycopy(buf, 0, trimmed, 0, trimmed.length);
+            ret.put("dataBase64", Base64.encodeToString(trimmed, Base64.NO_WRAP));
+        }
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public synchronized void configureUart(PluginCall call) {
+        if (activeConnection == null || activeDevice == null) {
+            call.reject("No active USB-OTG connection.");
+            return;
+        }
+        int baudRate = call.getInt("baudRate", 115200);
+        int parity = call.getInt("parity", 0); // 0=None, 1=Odd, 2=Even
+        int vid = activeDevice.getVendorId();
+
+        // Find CDC-ACM Data interface (0x0A) first for composite probes like TI XDS110 / ST-LINK VCP
+        UsbInterface cdcDataIface = null;
+        UsbInterface cdcCtrlIface = null;
+        for (int i = 0; i < activeDevice.getInterfaceCount(); i++) {
+            UsbInterface iface = activeDevice.getInterface(i);
+            if (iface.getInterfaceClass() == UsbConstants.USB_CLASS_COMM && cdcCtrlIface == null) {
+                cdcCtrlIface = iface;
+            }
+            if (iface.getInterfaceClass() == UsbConstants.USB_CLASS_CDC_DATA) {
+                UsbEndpoint o = null, in = null;
+                for (int e = 0; e < iface.getEndpointCount(); e++) {
+                    UsbEndpoint ep = iface.getEndpoint(e);
+                    if (ep.getType() == UsbConstants.USB_ENDPOINT_XFER_BULK) {
+                        if (ep.getDirection() == UsbConstants.USB_DIR_OUT) o = ep;
+                        if (ep.getDirection() == UsbConstants.USB_DIR_IN) in = ep;
+                    }
+                }
+                if (o != null && in != null) {
+                    cdcDataIface = iface;
+                    uartOut = o;
+                    uartIn = in;
+                    break;
+                }
+            }
+        }
+
+        if (cdcDataIface != null) {
+            if (cdcDataIface != activeInterface) {
+                activeConnection.claimInterface(cdcDataIface, true);
+            }
+            uartInterface = cdcDataIface;
+            int ctrlIdx = cdcCtrlIface != null ? cdcCtrlIface.getId() : 0;
+            byte[] lineCoding = new byte[] {
+                (byte) (baudRate & 0xFF),
+                (byte) ((baudRate >> 8) & 0xFF),
+                (byte) ((baudRate >> 16) & 0xFF),
+                (byte) ((baudRate >> 24) & 0xFF),
+                0, // 1 stop bit
+                (byte) parity,
+                8  // 8 data bits
+            };
+            activeConnection.controlTransfer(0x21, 0x20, 0, ctrlIdx, lineCoding, lineCoding.length, 1500);
+            activeConnection.controlTransfer(0x21, 0x22, 0x03, ctrlIdx, null, 0, 1500); // DTR + RTS
+        } else {
+            // Standalone USB-UART chip (CH340, CP210x, FTDI, PL2303)
+            uartInterface = activeInterface;
+            uartOut = bulkOut;
+            uartIn = bulkIn;
+            if (uartOut == null || uartIn == null) {
+                call.reject("This USB device does not expose a USB-UART serial interface.");
+                return;
+            }
+            if (vid == 0x1A86) {
+                // WCH CH340 / CH341 UART init
+                activeConnection.controlTransfer(0x40, 0xA1, 0, 0, null, 0, 1000);
+                int factor;
+                int divisor;
+                if (baudRate == 9600) { factor = 0xB2; divisor = 0x02; }
+                else if (baudRate == 38400) { factor = 0x64; divisor = 0x03; }
+                else if (baudRate == 57600) { factor = 0x98; divisor = 0x03; }
+                else { factor = 0xCC; divisor = 0x03; } // 115200
+                int val = ((factor & 0xFF) << 8) | (divisor & 0xFF) | 0x80;
+                activeConnection.controlTransfer(0x40, 0x9A, 0x1312, val, null, 0, 1000);
+                int lcr = 0xC3 | (parity == 2 ? 0x18 : (parity == 1 ? 0x08 : 0x00));
+                activeConnection.controlTransfer(0x40, 0x9A, 0x2518, lcr, null, 0, 1000);
+            } else if (vid == 0x10C4) {
+                // Silicon Labs CP210x
+                activeConnection.controlTransfer(0x41, 0x00, 0x0001, 0, null, 0, 1000); // IFC_ENABLE
+                byte[] baudBytes = new byte[] {
+                    (byte) (baudRate & 0xFF),
+                    (byte) ((baudRate >> 8) & 0xFF),
+                    (byte) ((baudRate >> 16) & 0xFF),
+                    (byte) ((baudRate >> 24) & 0xFF)
+                };
+                activeConnection.controlTransfer(0x41, 0x1E, 0, 0, baudBytes, 4, 1000); // SET_BAUDRATE
+                int lineCtl = 0x0800 | (parity == 2 ? 0x0020 : (parity == 1 ? 0x0010 : 0x0000));
+                activeConnection.controlTransfer(0x41, 0x03, lineCtl, 0, null, 0, 1000); // SET_LINE_CTL
+            } else if (vid == 0x0403) {
+                // FTDI FT232 / FT2232
+                activeConnection.controlTransfer(0x40, 0x00, 0x0000, 0, null, 0, 1000); // RESET
+                int div = Math.max(1, 3000000 / Math.max(300, baudRate));
+                activeConnection.controlTransfer(0x40, 0x03, div & 0xFFFF, 0, null, 0, 1000); // SET_BAUD
+                int dataVal = 8 | (parity == 2 ? (2 << 8) : (parity == 1 ? (1 << 8) : 0));
+                activeConnection.controlTransfer(0x40, 0x04, dataVal, 0, null, 0, 1000); // SET_DATA
+            } else if (vid == 0x067B) {
+                // Prolific PL2303
+                byte[] lineCoding = new byte[] {
+                    (byte) (baudRate & 0xFF),
+                    (byte) ((baudRate >> 8) & 0xFF),
+                    (byte) ((baudRate >> 16) & 0xFF),
+                    (byte) ((baudRate >> 24) & 0xFF),
+                    0, (byte) parity, 8
+                };
+                activeConnection.controlTransfer(0x21, 0x20, 0, 0, lineCoding, 7, 1000);
+            }
+        }
+
+        JSObject ret = new JSObject();
+        ret.put("configured", true);
+        ret.put("baudRate", baudRate);
+        ret.put("isCdcAcm", cdcDataIface != null);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public synchronized void uartWrite(PluginCall call) {
+        if (activeConnection == null) {
+            call.reject("No active USB-OTG connection.");
+            return;
+        }
+        UsbEndpoint ep = uartOut != null ? uartOut : bulkOut;
+        if (ep == null) {
+            call.reject("No USB-UART OUT endpoint configured.");
+            return;
+        }
+        String b64 = call.getString("dataBase64", "");
+        byte[] data = Base64.decode(b64, Base64.DEFAULT);
+        int res = activeConnection.bulkTransfer(ep, data, data.length, 2500);
+        if (res < 0) {
+            call.reject("USB-UART write failed (code " + res + ").");
+            return;
+        }
+        JSObject ret = new JSObject();
+        ret.put("transferred", res);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public synchronized void uartRead(PluginCall call) {
+        if (activeConnection == null) {
+            call.reject("No active USB-OTG connection.");
+            return;
+        }
+        UsbEndpoint ep = uartIn != null ? uartIn : bulkIn;
+        if (ep == null) {
+            call.reject("No USB-UART IN endpoint configured.");
+            return;
+        }
+        int length = call.getInt("length", 64);
+        int timeout = call.getInt("timeout", 1200);
+        byte[] buf = new byte[Math.max(1, Math.min(length + 4, 4096))];
+        int res = activeConnection.bulkTransfer(ep, buf, buf.length, timeout);
+        if (res <= 0) {
+            JSObject empty = new JSObject();
+            empty.put("dataBase64", "");
+            empty.put("length", 0);
+            call.resolve(empty);
+            return;
+        }
+        int start = 0;
+        // FTDI bulk packets prepend 2 modem status bytes
+        if (activeDevice != null && activeDevice.getVendorId() == 0x0403 && res >= 2) {
+            start = 2;
+        }
+        int payloadLen = Math.max(0, res - start);
+        byte[] trimmed = new byte[payloadLen];
+        if (payloadLen > 0) {
+            System.arraycopy(buf, start, trimmed, 0, payloadLen);
+        }
+        JSObject ret = new JSObject();
+        ret.put("dataBase64", Base64.encodeToString(trimmed, Base64.NO_WRAP));
+        ret.put("length", payloadLen);
         call.resolve(ret);
     }
 

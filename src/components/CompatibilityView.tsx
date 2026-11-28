@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { ALL_CHIPS, CHIP_FAMILIES, PROGRAMMERS } from '../data/chips';
 import { generateWindowsBridgeScript, hardwareTransport } from '../lib/hardwareTransport';
+import { saveTextToDevice } from '../lib/fileDownload';
 import type { Translations } from '../lib/i18n';
 
 interface CompatibilityViewProps {
@@ -23,17 +24,9 @@ export function CompatibilityView({ t, onJumpToChip }: CompatibilityViewProps) {
   const [copied, setCopied] = useState(false);
   const caps = hardwareTransport.getCapabilities();
 
-  const handleDownloadBridge = () => {
+  const handleDownloadBridge = async () => {
     const script = generateWindowsBridgeScript();
-    const blob = new Blob([script], { type: 'text/javascript;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'mesburn-bridge.mjs';
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+    await saveTextToDevice(script, 'mesburn-bridge.mjs', 'text/javascript;charset=utf-8');
   };
 
   const handleCopyCmd = async () => {
