@@ -106,6 +106,10 @@ interface NativeUsbDeviceInfo {
   epIn?: number;
 }
 
+interface NativeUsbListenerHandle {
+  remove: () => Promise<void> | void;
+}
+
 interface NativeUsbOtgPlugin {
   listDevices(): Promise<{ devices: NativeUsbDeviceInfo[] }>;
   connectDevice(options?: { deviceName?: string }): Promise<NativeUsbDeviceInfo>;
@@ -115,7 +119,7 @@ interface NativeUsbOtgPlugin {
   addListener?(
     eventName: 'usbAttached' | 'usbDetached',
     listenerFunc: (info: NativeUsbDeviceInfo) => void
-  ): Promise<{ remove: () => Promise<void> }>;
+  ): NativeUsbListenerHandle | Promise<NativeUsbListenerHandle>;
 }
 
 function getNativeUsbOtgPlugin(): NativeUsbOtgPlugin | null {
@@ -519,14 +523,14 @@ class HardwareTransportManager {
 
     // 1. Native Android APK USB-OTG broadcast listener
     const nativeUsb = getNativeUsbOtgPlugin();
-    if (nativeUsb && nativeUsb.addListener) {
-      let attachHandle: { remove: () => Promise<void> } | null = null;
-      let detachHandle: { remove: () => Promise<void> } | null = null;
+    if (nativeUsb && typeof nativeUsb.addListener === 'function') {
+      let attachHandle: NativeUsbListenerHandle | null = null;
+      let detachHandle: NativeUsbListenerHandle | null = null;
       let cancelled = false;
 
-      nativeUsb
-        .addListener('usbAttached', async (info) => {
-          if (cancelled) return;
+      try {
+        const attachRes = nativeUsb.addListener('usbAttached', async (info) => {
+          if (cancelled || !info) return;
           try {
             const opened = await nativeUsb.connectDevice({ deviceName: info.deviceName });
             const connected = await this.initializeOpenedUsbDevice(
@@ -537,16 +541,21 @@ class HardwareTransportManager {
           } catch {
             // User can tap Detect Tool if permission prompt was dismissed
           }
-        })
-        .then((h) => {
-          if (cancelled) void h.remove();
-          else attachHandle = h;
-        })
-        .catch(() => {});
+        });
+        Promise.resolve(attachRes)
+          .then((h) => {
+            if (!h) return;
+            if (cancelled) void h.remove?.();
+            else attachHandle = h;
+          })
+          .catch(() => {});
+      } catch {
+        // Ignore if plugin listener registration is unavailable
+      }
 
-      nativeUsb
-        .addListener('usbDetached', (info) => {
-          if (cancelled) return;
+      try {
+        const detachRes = nativeUsb.addListener('usbDetached', (info) => {
+          if (cancelled || !info) return;
           if (
             this.usbDevice &&
             info.vendorId === this.usbDevice.vendorId &&
@@ -557,17 +566,30 @@ class HardwareTransportManager {
             onLog('Android USB-OTG programmer disconnected.', 'warn');
             onDisconnected();
           }
-        })
-        .then((h) => {
-          if (cancelled) void h.remove();
-          else detachHandle = h;
-        })
-        .catch(() => {});
+        });
+        Promise.resolve(detachRes)
+          .then((h) => {
+            if (!h) return;
+            if (cancelled) void h.remove?.();
+            else detachHandle = h;
+          })
+          .catch(() => {});
+      } catch {
+        // Ignore if plugin listener registration is unavailable
+      }
 
       cleanups.push(() => {
         cancelled = true;
-        void attachHandle?.remove();
-        void detachHandle?.remove();
+        try {
+          void attachHandle?.remove?.();
+        } catch {
+          // ignore
+        }
+        try {
+          void detachHandle?.remove?.();
+        } catch {
+          // ignore
+        }
       });
     }
 

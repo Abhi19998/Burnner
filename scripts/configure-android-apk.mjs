@@ -1088,32 +1088,36 @@ public class NativeUsbPlugin extends Plugin {
     @Override
     public void load() {
         super.load();
-        Context ctx = getContext();
-        if (ctx == null || hotplugReceiver != null) return;
+        try {
+            Context ctx = getContext();
+            if (ctx == null || hotplugReceiver != null) return;
 
-        hotplugReceiver = new BroadcastReceiver() {
-            @Override
-            public void onReceive(Context context, Intent intent) {
-                if (intent == null) return;
-                String action = intent.getAction();
-                UsbDevice dev = extractUsbDevice(intent);
-                if (dev == null) return;
-                UsbManager manager = getUsbManager();
-                if (UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(action)) {
-                    notifyListeners("usbAttached", serializeDevice(manager, dev));
-                } else if (UsbManager.ACTION_USB_DEVICE_DETACHED.equals(action)) {
-                    if (activeDevice != null && dev.getDeviceName().equals(activeDevice.getDeviceName())) {
-                        closeActive();
+            hotplugReceiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    if (intent == null) return;
+                    String action = intent.getAction();
+                    UsbDevice dev = extractUsbDevice(intent);
+                    if (dev == null) return;
+                    UsbManager manager = getUsbManager();
+                    if (UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(action)) {
+                        notifyListeners("usbAttached", serializeDevice(manager, dev));
+                    } else if (UsbManager.ACTION_USB_DEVICE_DETACHED.equals(action)) {
+                        if (activeDevice != null && dev.getDeviceName().equals(activeDevice.getDeviceName())) {
+                            closeActive();
+                        }
+                        notifyListeners("usbDetached", serializeDevice(manager, dev));
                     }
-                    notifyListeners("usbDetached", serializeDevice(manager, dev));
                 }
-            }
-        };
+            };
 
-        IntentFilter filter = new IntentFilter();
-        filter.addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED);
-        filter.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);
-        ContextCompat.registerReceiver(ctx, hotplugReceiver, filter, ContextCompat.RECEIVER_EXPORTED);
+            IntentFilter filter = new IntentFilter();
+            filter.addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED);
+            filter.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);
+            ContextCompat.registerReceiver(ctx, hotplugReceiver, filter, ContextCompat.RECEIVER_EXPORTED);
+        } catch (Throwable ignored) {
+            hotplugReceiver = null;
+        }
     }
 
     private synchronized void closeActive() {
