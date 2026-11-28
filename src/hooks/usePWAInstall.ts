@@ -10,6 +10,8 @@ export function usePWAInstall() {
   const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [isInstalled, setIsInstalled] = useState(false);
   const [isIOS, setIsIOS] = useState(false);
+  const [isAndroid, setIsAndroid] = useState(false);
+  const [isInIframe, setIsInIframe] = useState(false);
 
   useEffect(() => {
     const standalone =
@@ -19,7 +21,15 @@ export function usePWAInstall() {
 
     const ua = window.navigator.userAgent;
     const ios = /iPad|iPhone|iPod/.test(ua) && !(window as unknown as { MSStream?: unknown }).MSStream;
+    const android = /Android/i.test(ua);
     setIsIOS(ios);
+    setIsAndroid(android);
+
+    try {
+      setIsInIframe(window.self !== window.top);
+    } catch {
+      setIsInIframe(true);
+    }
 
     const onBeforeInstall = (e: Event) => {
       e.preventDefault();
@@ -53,10 +63,13 @@ export function usePWAInstall() {
   };
 
   return {
-    canInstall: !isInstalled && (Boolean(deferredPrompt) || isIOS),
+    // Always show install affordance until the app is installed in standalone mode
+    canInstall: !isInstalled,
     hasNativePrompt: Boolean(deferredPrompt),
     isInstalled,
     isIOS,
+    isAndroid,
+    isInIframe,
     promptInstall,
   };
 }

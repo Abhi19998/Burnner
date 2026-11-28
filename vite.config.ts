@@ -19,10 +19,21 @@ export default defineConfig(() => {
           short_name: 'MES Burn',
           description: 'Cross-platform microcontroller IC flashing, firmware verification, MEG decryptor, and MEC merger.',
           theme_color: '#0f172a',
-          background_color: '#f8fafc',
+          background_color: '#0f172a',
           display: 'standalone',
+          orientation: 'any',
           start_url: '/',
           scope: '/',
+          prefer_related_applications: false,
+          categories: ['utilities', 'developer', 'productivity'],
+          shortcuts: [
+            {
+              name: 'Quick IC Burn',
+              short_name: 'Quick Burn',
+              url: '/',
+              icons: [{ src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png' }],
+            },
+          ],
           icons: [
             {
               src: '/pwa-192x192.png',
@@ -46,6 +57,7 @@ export default defineConfig(() => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+          navigateFallbackDenylist: [/^\/api\//, /^\/ws\//],
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
