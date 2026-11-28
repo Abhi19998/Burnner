@@ -112,6 +112,10 @@ interface NativeUsbOtgPlugin {
   disconnect(): Promise<{ disconnected: boolean }>;
   transferOut(options: { dataBase64: string; endpoint?: number }): Promise<{ transferred: number }>;
   transferIn(options: { length: number; endpoint?: number }): Promise<{ dataBase64: string; length: number }>;
+  addListener?(
+    eventName: 'usbAttached' | 'usbDetached',
+    listenerFunc: (info: NativeUsbDeviceInfo) => void
+  ): Promise<{ remove: () => Promise<void> }>;
 }
 
 function getNativeUsbOtgPlugin(): NativeUsbOtgPlugin | null {
@@ -214,8 +218,15 @@ const EXTRA_OTG_SIGNATURES: Array<{
   { vid: 0x0483, pid: 0x374e, name: 'ST-LINK/V3', category: 'STM8 / STM32 Debugger', programmerId: 'stlink', families: ['STM8', 'STM32'], directFlash: false, note: 'High-Speed SWD / SWIM' },
   { vid: 0x0483, pid: 0x374f, name: 'ST-LINK/V3 (Bridge)', category: 'STM8 / STM32 Debugger', programmerId: 'stlink', families: ['STM8', 'STM32'], directFlash: false, note: 'SWD / UART Bridge' },
   { vid: 0x0483, pid: 0x3753, name: 'ST-LINK/V3 Mini', category: 'STM8 / STM32 Debugger', programmerId: 'stlink', families: ['STM8', 'STM32'], directFlash: false, note: 'SWD / VCP' },
+  { vid: 0x0451, pid: 0xbef4, name: 'TI XDS110 (DFU Mode)', category: 'TI C2000 Debug Probe', programmerId: 'xds110', families: ['TI_DSP', 'HXS_DSP'], directFlash: false, note: 'cJTAG / JTAG (DSLite.exe)' },
+  { vid: 0x045b, pid: 0x82a1, name: 'Renesas E2 Lite', category: 'Renesas Programmer', programmerId: 'ezcube23', families: ['RENESAS_RL78_RA', 'RENESAS_RX'], directFlash: false, note: 'FINE / 1-Wire / SWD (RFP)' },
+  { vid: 0x045b, pid: 0x82a2, name: 'Renesas EZ-CUBE3', category: 'Renesas Programmer', programmerId: 'ezcube23', families: ['RENESAS_RL78_RA', 'RENESAS_RX'], directFlash: false, note: 'FINE / 1-Wire / SWD (RFP)' },
+  { vid: 0x045b, name: 'Renesas USB Programmer', category: 'Renesas Programmer', programmerId: 'ezcube23', families: ['RENESAS_RL78_RA', 'RENESAS_RX'], directFlash: false, note: 'Renesas Flash Programmer' },
   { vid: 0x30cc, pid: 0x9528, name: 'Eastsoft ES Pro Link', category: 'Eastsoft Programmer', programmerId: 'esburner', families: ['EASTSOFT'], directFlash: false, note: 'ES-Link Pro SWD' },
+  { vid: 0x30cc, name: 'Eastsoft ES Link', category: 'Eastsoft Programmer', programmerId: 'esburner', families: ['EASTSOFT'], directFlash: false, note: 'ES-Link SWD' },
+  { vid: 0x1b3f, name: 'Fortior F-Burner', category: 'Fortior Programmer', programmerId: 'fburner', families: ['FORTIOR'], directFlash: false, note: 'Fortior C2 / KeilWriter' },
   { vid: 0x1a86, pid: 0x5523, name: 'CH341 (UART Mode)', category: 'USB-UART / Switch Jumper to I2C', programmerId: 'ch341a', families: ['EEPROM', 'RENESAS_RL78_RA'], directFlash: false, note: 'Set CH341A jumper to P/S (I2C) mode for 24Cxx flashing' },
+  { vid: 0x1a86, pid: 0x8010, name: 'WCH-Link / CMSIS-DAP', category: 'SWD / RISC-V Probe', programmerId: 'cmsis-dap', families: ['HXS_DSP', 'BAT32G', 'LINKO_SYNWIT', 'STM32'], directFlash: false, note: 'CMSIS-DAP SWD' },
   { vid: 0x1a86, pid: 0x7523, name: 'CH340 USB-Serial Adapter', category: 'USB-UART Bootloader', families: ['STM32', 'RENESAS_RL78_RA'], directFlash: false, note: 'UART Serial Adapter' },
   { vid: 0x10c4, pid: 0xea60, name: 'CP210x USB-UART Bridge', category: 'USB-UART Bootloader', families: ['STM32', 'RENESAS_RL78_RA'], directFlash: false, note: 'Silicon Labs UART Bridge' },
   { vid: 0x0403, pid: 0x6001, name: 'FT232R USB-UART Adapter', category: 'USB-UART Bootloader', families: ['STM32', 'RENESAS_RL78_RA'], directFlash: false, note: 'FTDI UART Bridge' },
@@ -455,12 +466,21 @@ class HardwareTransportManager {
     if (nativeUsb) {
       try {
         const res = await nativeUsb.listDevices();
-        const permitted = (res.devices ?? []).filter((d) => d.hasPermission);
-        if (permitted.length > 0) {
+        const attached = res.devices ?? [];
+        const permitted = attached.filter((d) => d.hasPermission);
+        const candidates =
+          permitted.length > 0
+            ? permitted
+            : attached.filter(
+                (d) =>
+                  PROGRAMMERS.some((p) => p.vid === d.vendorId && p.pid === d.productId) ||
+                  EXTRA_OTG_SIGNATURES.some((s) => s.vid === d.vendorId)
+              );
+        if (candidates.length > 0) {
           const preferred =
-            permitted.find((d) => PROGRAMMERS.some((p) => p.vid === d.vendorId && p.pid === d.productId)) ??
-            permitted.find((d) => EXTRA_OTG_SIGNATURES.some((s) => s.vid === d.vendorId)) ??
-            permitted[0];
+            candidates.find((d) => PROGRAMMERS.some((p) => p.vid === d.vendorId && p.pid === d.productId)) ??
+            candidates.find((d) => EXTRA_OTG_SIGNATURES.some((s) => s.vid === d.vendorId)) ??
+            candidates[0];
           const connected = await nativeUsb.connectDevice({ deviceName: preferred.deviceName });
           return await this.initializeOpenedUsbDevice(
             createNativeUsbDeviceAdapter(nativeUsb, connected),
@@ -468,7 +488,7 @@ class HardwareTransportManager {
           );
         }
       } catch {
-        // Ignore auto-scan failures
+        // Ignore auto-scan failures or dismissed permission prompts
       }
       return null;
     }
@@ -495,39 +515,98 @@ class HardwareTransportManager {
     onDisconnected: () => void,
     onLog: LogCallback
   ): () => void {
-    const usb = this.getNavUsb();
-    if (!usb || !usb.addEventListener || !usb.removeEventListener) {
-      return () => {};
+    const cleanups: Array<() => void> = [];
+
+    // 1. Native Android APK USB-OTG broadcast listener
+    const nativeUsb = getNativeUsbOtgPlugin();
+    if (nativeUsb && nativeUsb.addListener) {
+      let attachHandle: { remove: () => Promise<void> } | null = null;
+      let detachHandle: { remove: () => Promise<void> } | null = null;
+      let cancelled = false;
+
+      nativeUsb
+        .addListener('usbAttached', async (info) => {
+          if (cancelled) return;
+          try {
+            const opened = await nativeUsb.connectDevice({ deviceName: info.deviceName });
+            const connected = await this.initializeOpenedUsbDevice(
+              createNativeUsbDeviceAdapter(nativeUsb, opened),
+              onLog
+            );
+            onConnected(connected);
+          } catch {
+            // User can tap Detect Tool if permission prompt was dismissed
+          }
+        })
+        .then((h) => {
+          if (cancelled) void h.remove();
+          else attachHandle = h;
+        })
+        .catch(() => {});
+
+      nativeUsb
+        .addListener('usbDetached', (info) => {
+          if (cancelled) return;
+          if (
+            this.usbDevice &&
+            info.vendorId === this.usbDevice.vendorId &&
+            info.productId === this.usbDevice.productId
+          ) {
+            this.usbDevice = null;
+            this.currentDevice = null;
+            onLog('Android USB-OTG programmer disconnected.', 'warn');
+            onDisconnected();
+          }
+        })
+        .then((h) => {
+          if (cancelled) void h.remove();
+          else detachHandle = h;
+        })
+        .catch(() => {});
+
+      cleanups.push(() => {
+        cancelled = true;
+        void attachHandle?.remove();
+        void detachHandle?.remove();
+      });
     }
 
-    const handleConnect = async (ev: { device: UsbDeviceLike }) => {
-      try {
-        const connected = await this.initializeOpenedUsbDevice(ev.device, onLog);
-        onConnected(connected);
-      } catch {
-        // Ignore transient plug-in error
-      }
-    };
+    // 2. Browser WebUSB connect/disconnect events
+    const usb = this.getNavUsb();
+    if (usb && usb.addEventListener && usb.removeEventListener) {
+      const handleConnect = async (ev: { device: UsbDeviceLike }) => {
+        try {
+          const connected = await this.initializeOpenedUsbDevice(ev.device, onLog);
+          onConnected(connected);
+        } catch {
+          // Ignore transient plug-in error
+        }
+      };
 
-    const handleDisconnect = (ev: { device: UsbDeviceLike }) => {
-      if (
-        this.usbDevice &&
-        ev.device.vendorId === this.usbDevice.vendorId &&
-        ev.device.productId === this.usbDevice.productId
-      ) {
-        this.usbDevice = null;
-        this.currentDevice = null;
-        onLog('USB-OTG programmer disconnected.', 'warn');
-        onDisconnected();
-      }
-    };
+      const handleDisconnect = (ev: { device: UsbDeviceLike }) => {
+        if (
+          this.usbDevice &&
+          ev.device.vendorId === this.usbDevice.vendorId &&
+          ev.device.productId === this.usbDevice.productId
+        ) {
+          this.usbDevice = null;
+          this.currentDevice = null;
+          onLog('USB-OTG programmer disconnected.', 'warn');
+          onDisconnected();
+        }
+      };
 
-    usb.addEventListener('connect', handleConnect);
-    usb.addEventListener('disconnect', handleDisconnect);
+      usb.addEventListener('connect', handleConnect);
+      usb.addEventListener('disconnect', handleDisconnect);
+
+      cleanups.push(() => {
+        usb.removeEventListener?.('connect', handleConnect);
+        usb.removeEventListener?.('disconnect', handleDisconnect);
+      });
+    }
 
     return () => {
-      usb.removeEventListener?.('connect', handleConnect);
-      usb.removeEventListener?.('disconnect', handleDisconnect);
+      for (const fn of cleanups) fn();
     };
   }
 
@@ -920,6 +999,7 @@ class HardwareTransportManager {
       chipName: string;
       family: string;
       desktopTool: string;
+      flashBytes?: number;
       fileName?: string;
       firmwareBase64?: string;
       proTiming?: boolean;
@@ -966,19 +1046,20 @@ class HardwareTransportManager {
 
 export const hardwareTransport = new HardwareTransportManager();
 
-// Downloadable companion Windows Node.js bridge script wrapping C:\Ccs_base_test\ tools
+// Downloadable companion Windows Node.js bridge script wrapping C:\Ccs_base_test\ and TI UniFlash/CCS tools
 export function generateWindowsBridgeScript(): string {
   return `#!/usr/bin/env node
 /**
  * MES Burn Windows PC Bridge (mesburn-bridge.mjs)
- * Connects Android / iOS / Desktop browsers over local Wi-Fi (WebSocket)
- * to your existing Windows MES Burn vendor CLI tools in C:\\Ccs_base_test\\
+ * Connects PC Chrome / Android APK over localhost or Wi-Fi (WebSocket)
+ * to TI DSLite.exe (XDS110), STM32_Programmer_CLI.exe, OpenOCD, ESBurner, JFlash, etc.
  *
- * Setup on Windows PC:
+ * Setup on Windows PC (run in PowerShell / CMD):
  *   1. Install Node.js 18+ (https://nodejs.org)
  *   2. Run: npm install ws
  *   3. Run: node mesburn-bridge.mjs
- *   4. Enter the printed ws://<PC-IP>:8765 URL in MES Burn Mobile & Web
+ *   4. In MES Burn (PC Chrome), click "Connect PC Bridge" (ws://127.0.0.1:8765)
+ *      NOTE: Close any WebUSB claim on XDS110 first so DSLite.exe can access the probe.
  */
 import { WebSocketServer } from 'ws';
 import { spawn } from 'node:child_process';
@@ -989,35 +1070,160 @@ import path from 'node:path';
 const PORT = Number(process.env.PORT || 8765);
 const BASE_DIR = process.env.MESBURN_DIR || 'C:\\\\Ccs_base_test';
 
-const TOOL_PATHS = {
-  'STM32_Programmer_CLI.exe': path.join(BASE_DIR, 'STM32', 'STM32_Programmer_CLI.exe'),
-  'DSLite.exe': path.join(BASE_DIR, 'ccs_base', 'DebugServer', 'bin', 'DSLite.exe'),
-  'openocd.exe': path.join(BASE_DIR, 'openocd', 'bin', 'openocd.exe'),
-  'esburnercli.exe': path.join(BASE_DIR, 'ES', 'esburnercli.exe'),
-  'JFlash.exe': path.join(BASE_DIR, 'JLink', 'JFlash.exe'),
-  'FU68xxKeilWriter.exe': path.join(BASE_DIR, 'Fortior', 'FU68xxKeilWriter.exe'),
-};
+function findFirstExisting(candidates) {
+  for (const p of candidates) {
+    if (p && fs.existsSync(p)) return p;
+  }
+  return candidates[0];
+}
+
+function findTiDirTools(subPath) {
+  const results = [];
+  const tiRoot = 'C:\\\\ti';
+  if (fs.existsSync(tiRoot)) {
+    try {
+      const entries = fs.readdirSync(tiRoot).sort().reverse();
+      for (const entry of entries) {
+        const direct = path.join(tiRoot, entry, subPath);
+        if (fs.existsSync(direct)) results.push(direct);
+      }
+    } catch {}
+  }
+  return results;
+}
+
+function findRenesasRfpCli() {
+  const roots = [
+    path.join(BASE_DIR, 'Renesas'),
+    'C:\\\\Program Files (x86)\\\\Renesas Electronics\\\\Programming Tools',
+    'C:\\\\Program Files\\\\Renesas Electronics\\\\Programming Tools',
+  ];
+  const found = [];
+  for (const root of roots) {
+    if (!fs.existsSync(root)) continue;
+    const direct = path.join(root, 'rfp-cli.exe');
+    if (fs.existsSync(direct)) found.push(direct);
+    try {
+      for (const sub of fs.readdirSync(root).sort().reverse()) {
+        const nested = path.join(root, sub, 'rfp-cli.exe');
+        if (fs.existsSync(nested)) found.push(nested);
+      }
+    } catch {}
+  }
+  return found;
+}
+
+function resolveToolPaths() {
+  return {
+    'DSLite.exe': findFirstExisting([
+      process.env.DSLITE_PATH,
+      path.join(BASE_DIR, 'ccs_base', 'DebugServer', 'bin', 'DSLite.exe'),
+      ...findTiDirTools(path.join('deskdb', 'content', 'TICloudAgent', 'win', 'ccs_base', 'DebugServer', 'bin', 'DSLite.exe')),
+      ...findTiDirTools(path.join('ccs', 'ccs_base', 'DebugServer', 'bin', 'DSLite.exe')),
+    ]),
+    'STM32_Programmer_CLI.exe': findFirstExisting([
+      path.join(BASE_DIR, 'STM32', 'STM32_Programmer_CLI.exe'),
+      'C:\\\\Program Files\\\\STMicroelectronics\\\\STM32Cube\\\\STM32CubeProgrammer\\\\bin\\\\STM32_Programmer_CLI.exe',
+      'C:\\\\Program Files (x86)\\\\STMicroelectronics\\\\STM32Cube\\\\STM32CubeProgrammer\\\\bin\\\\STM32_Programmer_CLI.exe',
+    ]),
+    'STVP_CmdLine.exe': findFirstExisting([
+      path.join(BASE_DIR, 'STM8', 'STVP_CmdLine.exe'),
+      'C:\\\\Program Files (x86)\\\\STMicroelectronics\\\\st_toolset\\\\stvp\\\\STVP_CmdLine.exe',
+      'C:\\\\Program Files\\\\STMicroelectronics\\\\st_toolset\\\\stvp\\\\STVP_CmdLine.exe',
+    ]),
+    'openocd.exe': findFirstExisting([
+      path.join(BASE_DIR, 'openocd', 'bin', 'openocd.exe'),
+      'C:\\\\Program Files\\\\OpenOCD\\\\bin\\\\openocd.exe',
+    ]),
+    'rfp-cli.exe': findFirstExisting([
+      process.env.RFP_CLI_PATH,
+      ...findRenesasRfpCli(),
+      path.join(BASE_DIR, 'Renesas', 'rfp-cli.exe'),
+    ]),
+    'esburnercli.exe': findFirstExisting([
+      path.join(BASE_DIR, 'ES', 'esburnercli.exe'),
+    ]),
+    'JLink.exe': findFirstExisting([
+      path.join(BASE_DIR, 'JLink', 'JLink.exe'),
+      'C:\\\\Program Files\\\\SEGGER\\\\JLink\\\\JLink.exe',
+      'C:\\\\Program Files (x86)\\\\SEGGER\\\\JLink\\\\JLink.exe',
+    ]),
+    'JFlash.exe': findFirstExisting([
+      path.join(BASE_DIR, 'JLink', 'JFlash.exe'),
+      'C:\\\\Program Files\\\\SEGGER\\\\JLink\\\\JFlash.exe',
+      'C:\\\\Program Files (x86)\\\\SEGGER\\\\JLink\\\\JFlash.exe',
+    ]),
+    'FU68xxKeilWriter.exe': findFirstExisting([
+      path.join(BASE_DIR, 'Fortior', 'FU68xxKeilWriter.exe'),
+    ]),
+    'SC_Burner_CLI.exe': findFirstExisting([
+      path.join(BASE_DIR, 'SinOne', 'SC_Burner_CLI.exe'),
+      path.join(BASE_DIR, 'SinOne', 'ProgrammingTool.exe'),
+    ]),
+  };
+}
+
+const TOOL_PATHS = resolveToolPaths();
 
 function detectInstalledTools() {
   return Object.entries(TOOL_PATHS)
-    .filter(([, p]) => fs.existsSync(p))
+    .filter(([, p]) => p && fs.existsSync(p))
     .map(([name]) => name);
+}
+
+function getTiFlashStartHex(chipName) {
+  const n = (chipName || '').toUpperCase();
+  if (n.includes('280025') || n.includes('2800135') || n.includes('2800137') || n.includes('280049')) {
+    return '0x80000';
+  }
+  if (n.includes('28034') || n.includes('28035')) {
+    return '0x3E8000';
+  }
+  return '0x3F0000';
+}
+
+function resolveOrCreateCcxml(chipName) {
+  const existingCandidates = [
+    path.join(BASE_DIR, \`\${chipName}.ccxml\`),
+    path.join(BASE_DIR, 'ccxml', \`\${chipName}.ccxml\`),
+    path.join(process.cwd(), \`\${chipName}.ccxml\`),
+  ];
+  for (const p of existingCandidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  // Auto-generate a standard TI XDS110 cJTAG target config for C2000 DSP
+  const autoPath = path.join(os.tmpdir(), \`mesburn_\${chipName}_xds110.ccxml\`);
+  const xml = \`<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<configurations XML_version="1.2" id="configurations_0">
+  <configuration XML_version="1.2" id="configuration_0">
+    <instance XML_version="1.2" desc="Texas Instruments XDS110 USB Debug Probe" href="connections/TIXDS110_Connection.xml" id="Texas Instruments XDS110 USB Debug Probe" xml="TIXDS110_Connection.xml" xmlpath="connections"/>
+    <connection XML_version="1.2" id="Texas Instruments XDS110 USB Debug Probe">
+      <instance XML_version="1.2" href="drivers/tixds510c28x.xml" id="drivers" xml="tixds510c28x.xml" xmlpath="drivers"/>
+      <instance XML_version="1.2" href="drivers/tixds510cla2.xml" id="drivers" xml="tixds510cla2.xml" xmlpath="drivers"/>
+      <platform XML_version="1.2" id="platform_0">
+        <instance XML_version="1.2" desc="\${chipName}" href="devices/\${chipName}.xml" id="\${chipName}" xml="\${chipName}.xml" xmlpath="devices"/>
+      </platform>
+    </connection>
+  </configuration>
+</configurations>\`;
+  fs.writeFileSync(autoPath, xml, 'utf8');
+  return autoPath;
 }
 
 function getLanIp() {
   const nets = os.networkInterfaces();
   for (const list of Object.values(nets)) {
     for (const net of list || []) {
-      if (net.family === 'IPv4' && !net.internal) return net.address;
+      if (net.family === 'IPv4' && !net.internal && !net.address.startsWith('169.254.')) return net.address;
     }
   }
   return '127.0.0.1';
 }
 
 const wss = new WebSocketServer({ port: PORT, host: '0.0.0.0' });
-console.log(\`[MES Burn Bridge] Listening on ws://\${getLanIp()}:\${PORT}\`);
+console.log(\`[MES Burn Bridge] Listening on ws://127.0.0.1:\${PORT} (LAN: ws://\${getLanIp()}:\${PORT})\`);
 console.log(\`[MES Burn Bridge] Base tool folder: \${BASE_DIR}\`);
-console.log(\`[MES Burn Bridge] Detected tools: \${detectInstalledTools().join(', ') || '(none found yet)'}\`);
+console.log(\`[MES Burn Bridge] Detected tools: \${detectInstalledTools().join(', ') || '(none found — install vendor CLI or set MESBURN_DIR)'}\`);
 
 wss.on('connection', (ws) => {
   ws.on('message', (raw) => {
@@ -1049,6 +1255,8 @@ function handleExec(ws, msg) {
   const tmpFile = msg.firmwareBase64
     ? path.join(os.tmpdir(), \`mesburn_\${Date.now()}_\${(msg.fileName || 'fw.bin').replace(/[^a-zA-Z0-9._-]/g, '_')}\`)
     : null;
+  let readOutFile = null;
+  let scriptFile = null;
 
   if (tmpFile && msg.firmwareBase64) {
     let buf = Buffer.from(msg.firmwareBase64, 'base64');
@@ -1061,41 +1269,130 @@ function handleExec(ws, msg) {
 
   let exe = null;
   let args = [];
+  const flashLen = Number(msg.flashBytes) || 65536;
 
   if (msg.family === 'STM32') {
     exe = TOOL_PATHS['STM32_Programmer_CLI.exe'];
-    args = msg.action === 'ERASE'
-      ? ['-c', 'port=SWD', 'mode=HOTPLUG', 'freq=1800', '-e', 'all']
-      : ['-c', 'port=SWD', 'mode=HOTPLUG', 'freq=1800', '-me', '-p', tmpFile, '-v'];
+    if (msg.action === 'READ') {
+      readOutFile = path.join(os.tmpdir(), \`mesburn_read_\${Date.now()}.bin\`);
+      args = ['-c', 'port=SWD', 'mode=HOTPLUG', 'freq=1800', '-u', '0x08000000', String(flashLen), readOutFile];
+    } else if (msg.action === 'ERASE') {
+      args = ['-c', 'port=SWD', 'mode=HOTPLUG', 'freq=1800', '-e', 'all'];
+    } else if (msg.action === 'UNLOCK') {
+      args = ['-c', 'port=SWD', 'mode=HOTPLUG', 'freq=1800', '-ob', 'RDP=0xAA'];
+    } else {
+      args = ['-c', 'port=SWD', 'mode=HOTPLUG', 'freq=1800', '-me', '-p', tmpFile, '-v'];
+    }
+  } else if (msg.family === 'STM8') {
+    exe = TOOL_PATHS['STVP_CmdLine.exe'];
+    if (msg.action === 'READ') {
+      readOutFile = path.join(os.tmpdir(), \`mesburn_read_\${Date.now()}.s19\`);
+      args = ['-BoardName=ST-LINK', '-Port=USB', '-ProgMode=SWIM', \`-Device=\${msg.chipName}\`, \`-DumpProg=\${readOutFile}\`, '-no_loop'];
+    } else if (msg.action === 'ERASE' || msg.action === 'UNLOCK') {
+      args = ['-BoardName=ST-LINK', '-Port=USB', '-ProgMode=SWIM', \`-Device=\${msg.chipName}\`, '-erase', '-no_loop'];
+    } else {
+      args = ['-BoardName=ST-LINK', '-Port=USB', '-ProgMode=SWIM', \`-Device=\${msg.chipName}\`, \`-FileProg=\${tmpFile}\`, '-verif', '-no_loop'];
+    }
+  } else if (msg.family === 'TI_DSP') {
+    exe = TOOL_PATHS['DSLite.exe'];
+    const ccxml = resolveOrCreateCcxml(msg.chipName);
+    if (msg.action === 'READ') {
+      readOutFile = path.join(os.tmpdir(), \`mesburn_read_\${Date.now()}.bin\`);
+      const startHex = getTiFlashStartHex(msg.chipName);
+      // C28x addresses are 16-bit words; byte length / 2 = word count
+      const words = Math.max(1024, Math.floor((Number(msg.flashBytes) || 131072) / 2));
+      args = ['memory', '-c', ccxml, '-r', \`\${startHex},\${words}\`, '-f', readOutFile];
+    } else if (msg.action === 'ERASE') {
+      args = ['flash', '-c', ccxml, '-b', 'Erase'];
+    } else if (msg.action === 'UNLOCK') {
+      args = ['flash', '-c', ccxml, '-b', 'Unlock'];
+    } else {
+      args = ['flash', '-c', ccxml, '-f', tmpFile, '-v'];
+    }
+  } else if (msg.family === 'HXS_DSP') {
+    exe = TOOL_PATHS['openocd.exe'];
+    if (msg.action === 'READ') {
+      readOutFile = path.join(os.tmpdir(), \`mesburn_read_\${Date.now()}.bin\`);
+      args = ['-f', 'interface/cmsis-dap.cfg', '-c', \`init; halt; dump_image \${readOutFile.replace(/\\\\/g, '/')} 0x600000 \${flashLen}; exit\`];
+    } else if (msg.action === 'ERASE') {
+      args = ['-f', 'interface/cmsis-dap.cfg', '-c', 'init; halt; flash erase_sector 0 0 last; exit'];
+    } else {
+      args = ['-f', 'interface/cmsis-dap.cfg', '-c', \`program \${tmpFile.replace(/\\\\/g, '/')} verify reset exit\`];
+    }
+  } else if (msg.family === 'RENESAS_RL78_RA' || msg.family === 'RENESAS_RX') {
+    exe = TOOL_PATHS['rfp-cli.exe'];
+    const deviceFamily = msg.family === 'RENESAS_RX' ? 'RX' : (msg.chipName.startsWith('R7FA') ? 'RA' : 'RL78');
+    if (msg.action === 'READ') {
+      readOutFile = path.join(os.tmpdir(), \`mesburn_read_\${Date.now()}.bin\`);
+      args = ['-device', deviceFamily, '-tool', 'e2l', '-read', readOutFile];
+    } else if (msg.action === 'ERASE') {
+      args = ['-device', deviceFamily, '-tool', 'e2l', '-erase'];
+    } else {
+      args = ['-device', deviceFamily, '-tool', 'e2l', '-auto', tmpFile];
+    }
+  } else if (msg.family === 'BAT32G' || msg.family === 'LINKO_SYNWIT') {
+    exe = fs.existsSync(TOOL_PATHS['JLink.exe']) ? TOOL_PATHS['JLink.exe'] : TOOL_PATHS['openocd.exe'];
+    if (exe && exe.toLowerCase().includes('jlink')) {
+      scriptFile = path.join(os.tmpdir(), \`mesburn_jlink_\${Date.now()}.jlink\`);
+      if (msg.action === 'READ') {
+        readOutFile = path.join(os.tmpdir(), \`mesburn_read_\${Date.now()}.bin\`);
+        fs.writeFileSync(scriptFile, \`connect\\nh\\nsavebin \${readOutFile} 0x0 \${flashLen}\\nexit\\n\`, 'utf8');
+      } else if (msg.action === 'ERASE' || msg.action === 'UNLOCK') {
+        fs.writeFileSync(scriptFile, 'connect\\nh\\nerase\\nexit\\n', 'utf8');
+      } else {
+        fs.writeFileSync(scriptFile, \`connect\\nh\\nerase\\nloadfile \${tmpFile} 0x0\\nverifyfile \${tmpFile} 0x0\\nr\\ng\\nexit\\n\`, 'utf8');
+      }
+      args = ['-device', msg.chipName, '-if', 'SWD', '-speed', '4000', '-autoconnect', '1', '-CommandFile', scriptFile];
+    } else {
+      if (msg.action === 'READ') {
+        readOutFile = path.join(os.tmpdir(), \`mesburn_read_\${Date.now()}.bin\`);
+        args = ['-f', 'interface/cmsis-dap.cfg', '-c', \`init; halt; dump_image \${readOutFile.replace(/\\\\/g, '/')} 0x0 \${flashLen}; exit\`];
+      } else {
+        args = ['-f', 'interface/cmsis-dap.cfg', '-c', \`program \${tmpFile.replace(/\\\\/g, '/')} verify reset exit\`];
+      }
+    }
   } else if (msg.family === 'EASTSOFT') {
     exe = TOOL_PATHS['esburnercli.exe'];
     const resRoot = path.join(BASE_DIR, 'ES', 'res');
+    if (msg.action === 'READ') {
+      readOutFile = path.join(os.tmpdir(), \`mesburn_read_\${Date.now()}.bin\`);
+      args = ['--chipname', msg.chipName, '--read', readOutFile, '--resroot', resRoot];
+    } else if (msg.action === 'ERASE') {
+      args = ['--chipname', msg.chipName, '--erase', '--resroot', resRoot];
+    } else {
+      args = ['--file_path', tmpFile, '--resroot', resRoot, '--verify_readback'];
+    }
+  } else if (msg.family === 'FORTIOR') {
+    exe = TOOL_PATHS['FU68xxKeilWriter.exe'];
     args = msg.action === 'READ'
-      ? ['--chipname', msg.chipName, '--verify_only', '--resroot', resRoot]
-      : ['--file_path', tmpFile, '--resroot', resRoot, '--verify_readback'];
-  } else if (msg.family === 'TI_DSP') {
-    exe = TOOL_PATHS['DSLite.exe'];
-    args = ['flash', '-c', path.join(BASE_DIR, \`\${msg.chipName}.ccxml\`), '-f', tmpFile, '-v'];
-  } else if (msg.family === 'HXS_DSP') {
-    exe = TOOL_PATHS['openocd.exe'];
-    args = ['-f', 'interface/cmsis-dap.cfg', '-c', \`program \${tmpFile} verify reset exit\`];
+      ? ['-r', msg.chipName]
+      : msg.action === 'ERASE'
+        ? ['-e', msg.chipName]
+        : ['-p', tmpFile, '-v'];
+  } else if (msg.family === 'SINONE') {
+    exe = TOOL_PATHS['SC_Burner_CLI.exe'];
+    args = msg.action === 'READ'
+      ? ['-chip', msg.chipName, '-read']
+      : msg.action === 'ERASE'
+        ? ['-chip', msg.chipName, '-erase']
+        : ['-chip', msg.chipName, '-program', tmpFile, '-verify'];
   } else {
     send({
       type: 'LOG',
       level: 'warn',
-      text: \`Tool wrapper for \${msg.chipName} (\${msg.desktopTool}) requires its vendor CLI path configured in TOOL_PATHS.\`,
+      text: \`Tool wrapper for \${msg.chipName} (\${msg.desktopTool}) requires its vendor CLI configured in TOOL_PATHS.\`,
     });
     send({
       type: 'RESULT',
       success: false,
-      message: \`Configure \${msg.desktopTool} command mapping in mesburn-bridge.mjs for \${msg.chipName}.\`,
+      message: \`Configure \${msg.desktopTool} command path in mesburn-bridge.mjs for \${msg.chipName}.\`,
     });
     return;
   }
 
   if (!exe || !fs.existsSync(exe)) {
-    send({ type: 'LOG', level: 'error', text: \`Vendor tool not found at: \${exe}\` });
-    send({ type: 'RESULT', success: false, message: \`Missing tool: \${exe}\` });
+    send({ type: 'LOG', level: 'error', text: \`Vendor tool not found at: \${exe}. Install \${msg.desktopTool} or set MESBURN_DIR.\` });
+    send({ type: 'RESULT', success: false, message: \`Missing \${msg.desktopTool} at \${exe}. Install vendor CLI or set MESBURN_DIR.\` });
     return;
   }
 
@@ -1123,11 +1420,26 @@ function handleExec(ws, msg) {
     if (tmpFile && fs.existsSync(tmpFile)) {
       try { fs.unlinkSync(tmpFile); } catch {}
     }
+    if (scriptFile && fs.existsSync(scriptFile)) {
+      try { fs.unlinkSync(scriptFile); } catch {}
+    }
+    let readbackBase64;
+    if (code === 0 && readOutFile && fs.existsSync(readOutFile)) {
+      try {
+        const dump = fs.readFileSync(readOutFile);
+        readbackBase64 = dump.toString('base64');
+        checksum = \`\${dump.length} B read\`;
+      } catch {}
+    }
+    if (readOutFile && fs.existsSync(readOutFile)) {
+      try { fs.unlinkSync(readOutFile); } catch {}
+    }
     send({ type: 'PROGRESS', percent: 100 });
     send({
       type: 'RESULT',
       success: code === 0,
       checksum,
+      readbackBase64,
       message: code === 0 ? \`\${msg.action} succeeded (exit 0)\` : \`Process exited with code \${code}\`,
     });
   });

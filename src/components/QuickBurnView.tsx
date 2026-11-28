@@ -23,7 +23,11 @@ import {
   parseFirmwareFile,
   type ParsedFirmware,
 } from '../lib/firmwareEngine';
-import { hardwareTransport, type ConnectedDevice } from '../lib/hardwareTransport';
+import {
+  generateWindowsBridgeScript,
+  hardwareTransport,
+  type ConnectedDevice,
+} from '../lib/hardwareTransport';
 import {
   appendBurnRecord,
   consumeQuotaBurn,
@@ -85,7 +89,14 @@ export function QuickBurnView({
   const [chipSearch, setChipSearch] = useState('');
   const [chipOpen, setChipOpen] = useState(false);
   const [showBridgeInput, setShowBridgeInput] = useState(false);
-  const [bridgeUrl, setBridgeUrl] = useState(() => loadBridgeUrl());
+  const otgCaps = useMemo(() => hardwareTransport.getCapabilities(), []);
+  const [bridgeUrl, setBridgeUrl] = useState(() => {
+    const saved = loadBridgeUrl();
+    if (!otgCaps.isAndroid && !otgCaps.isIos && saved === 'ws://192.168.1.100:8765') {
+      return 'ws://127.0.0.1:8765';
+    }
+    return saved;
+  });
   const [copiedFlag, setCopiedFlag] = useState<'flag' | 'origin' | null>(null);
 
   const [isBusy, setIsBusy] = useState(false);
@@ -100,7 +111,6 @@ export function QuickBurnView({
 
   const pendingRemoteReqIdRef = useRef<string | null>(null);
   const { notify } = useToast();
-  const otgCaps = useMemo(() => hardwareTransport.getCapabilities(), []);
 
   const selectedChip: ChipSpec = useMemo(
     () => ALL_CHIPS.find((c) => c.id === selectedChipId) ?? ALL_CHIPS[5],
@@ -290,17 +300,36 @@ export function QuickBurnView({
     }
   };
 
-  const handleConnectBridge = async () => {
+  const handleDownloadBridgeScript = () => {
+    const blob = new Blob([generateWindowsBridgeScript()], { type: 'text/javascript;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'mesburn-bridge.mjs';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    notify({
+      kind: 'firmware-parsed',
+      title: 'Downloaded mesburn-bridge.mjs',
+      detail: 'Run on Windows PC: npm install ws && node mesburn-bridge.mjs',
+    });
+  };
+
+  const handleConnectBridge = async (overrideUrl?: string) => {
+    const targetUrl = (overrideUrl ?? bridgeUrl).trim() || 'ws://127.0.0.1:8765';
     try {
       setIsBusy(true);
-      saveBridgeUrl(bridgeUrl);
-      const dev = await hardwareTransport.connectBridge(bridgeUrl, setLog);
+      setBridgeUrl(targetUrl);
+      saveBridgeUrl(targetUrl);
+      const dev = await hardwareTransport.connectBridge(targetUrl, setLog);
       onDeviceChange(dev);
       setShowBridgeInput(false);
       notify({
         kind: 'ic-detected',
         title: 'PC Bridge Connected',
-        detail: `${dev.name} · Target ${selectedChip.name}`,
+        detail: `${dev.name} · Ready for ${selectedChip.name} (${selectedChip.desktopTool})`,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to connect Windows PC Bridge.';
@@ -445,18 +474,29 @@ export function QuickBurnView({
             chipName: selectedChip.name,
             family: selectedChip.family,
             desktopTool: selectedChip.desktopTool,
+            flashBytes: selectedChip.flashBytes,
           },
           setProgress,
           setLog
         );
         const elapsed = Math.round(performance.now() - t0);
+        if (!res.success) {
+          setProgress(0);
+        }
+        if (res.success && res.readbackBase64) {
+          try {
+            onReadbackChange(base64ToUint8(res.readbackBase64));
+          } catch {
+            // ignore base64 decode error
+          }
+        }
         setStatus({ level: res.success ? 'success' : 'error', text: res.message });
         appendBurnRecord({
           chipName: selectedChip.name,
           family: selectedChip.family,
           action: 'READ',
           transport: 'PC_BRIDGE',
-          fileName: `${selectedChip.name}_read`,
+          fileName: `${selectedChip.name}_read.bin`,
           checksumSummary: res.checksum || 'Bridge Read',
           status: res.success ? 'PASS' : 'FAIL',
           durationMs: elapsed,
@@ -469,11 +509,14 @@ export function QuickBurnView({
           detail: res.checksum ? `${res.checksum} · ${elapsed} ms` : res.message,
         });
       } else {
-        const msg = `${selectedChip.name} requires Windows PC Bridge (${selectedChip.desktopTool}) to read.`;
+        setProgress(0);
+        setShowBridgeInput(true);
+        const msg = `${selectedChip.name} requires Windows PC Bridge (${selectedChip.desktopTool}) to read. Download mesburn-bridge.mjs and click Connect PC Bridge in Step 1.`;
         setStatus({ level: 'warn', text: msg });
         notify({ kind: 'warn', title: 'PC Bridge Required', detail: msg });
       }
     } catch (err) {
+      setProgress(0);
       const msg = err instanceof Error ? err.message : 'Read failed.';
       setStatus({ level: 'error', text: msg });
       notify({ kind: 'burn-fail', title: `Read Error · ${selectedChip.name}`, detail: msg });
@@ -579,6 +622,7 @@ export function QuickBurnView({
             chipName: selectedChip.name,
             family: selectedChip.family,
             desktopTool: selectedChip.desktopTool,
+            flashBytes: selectedChip.flashBytes,
             fileName: firmware.fileName,
             firmwareBase64: toBase64(
               firmware.xmlText ? new TextEncoder().encode(firmware.xmlText) : firmware.binary
@@ -588,6 +632,9 @@ export function QuickBurnView({
           setLog
         );
         const elapsed = Math.round(performance.now() - t0);
+        if (!res.success) {
+          setProgress(0);
+        }
         if (res.success && firmware.meg) {
           consumeQuotaBurn(firmware.meg.packageKey);
         }
@@ -614,11 +661,14 @@ export function QuickBurnView({
             : res.message,
         });
       } else {
-        const msg = `${selectedChip.name} requires Windows PC Bridge (${selectedChip.desktopTool}) to burn.`;
+        setProgress(0);
+        setShowBridgeInput(true);
+        const msg = `${selectedChip.name} requires Windows PC Bridge (${selectedChip.desktopTool}) to burn. Download mesburn-bridge.mjs and click Connect PC Bridge in Step 1.`;
         setStatus({ level: 'warn', text: msg });
         notify({ kind: 'warn', title: 'PC Bridge Required', detail: msg });
       }
     } catch (err) {
+      setProgress(0);
       const msg = err instanceof Error ? err.message : 'Burn failed.';
       setStatus({ level: 'error', text: msg });
       notify({ kind: 'burn-fail', title: `BURN FAILED · ${selectedChip.name}`, detail: msg });
@@ -772,6 +822,47 @@ export function QuickBurnView({
                   </button>
                 </div>
               </div>
+
+              {/* Inline PC Bridge action bar when USB tool is detected for a vendor-CLI IC */}
+              {connectedDevice.transport === 'WEBUSB' && selectedChip.family !== 'EEPROM' && (
+                <div className="pt-2.5 border-t border-emerald-200/80 dark:border-emerald-800/70 space-y-2">
+                  <div className="text-[11px] text-emerald-950/90 dark:text-emerald-200/90 leading-relaxed">
+                    Tool detected! Flashing/reading <strong className="font-mono">{selectedChip.name}</strong> uses{' '}
+                    <strong className="font-mono">{selectedChip.desktopTool}</strong> via Windows PC Bridge (auto-releases USB):
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleDownloadBridgeScript}
+                      className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-white dark:bg-slate-800 border border-emerald-300 dark:border-emerald-700 text-xs font-medium text-emerald-900 dark:text-emerald-200 hover:bg-emerald-100/70 dark:hover:bg-slate-700 cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Download mesburn-bridge.mjs</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => handleConnectBridge()}
+                      className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-teal-700 hover:bg-teal-600 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+                    >
+                      <Server className="w-3.5 h-3.5" />
+                      <span>Connect PC Bridge</span>
+                    </button>
+                  </div>
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={bridgeUrl}
+                      onChange={(e) => setBridgeUrl(e.target.value)}
+                      placeholder="ws://127.0.0.1:8765"
+                      className="flex-1 h-8 px-2.5 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-white/90 dark:bg-slate-900 font-mono text-[11px] text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-500"
+                    />
+                    <code className="text-[10px] font-mono text-emerald-900/80 dark:text-emerald-300/80 whitespace-nowrap">
+                      npm i ws &amp;&amp; node mesburn-bridge.mjs
+                    </code>
+                  </div>
+                </div>
+              )}
             </div>
           ) : remoteToolPeer?.tool?.connected ? (
             <div className="rounded-xl bg-teal-50/80 dark:bg-teal-950/40 border border-teal-200 dark:border-teal-800 px-3.5 py-3 space-y-1.5">
@@ -797,23 +888,36 @@ export function QuickBurnView({
               </div>
             </div>
           ) : showBridgeInput ? (
-            <div className="flex flex-col sm:flex-row gap-2">
-              <input
-                type="text"
-                value={bridgeUrl}
-                onChange={(e) => setBridgeUrl(e.target.value)}
-                placeholder="ws://192.168.1.100:8765"
-                className="flex-1 h-11 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-500"
-              />
-              <button
-                type="button"
-                disabled={isBusy}
-                onClick={handleConnectBridge}
-                className="inline-flex items-center justify-center gap-1.5 h-11 px-4 rounded-xl bg-slate-900 dark:bg-teal-600 hover:bg-slate-800 dark:hover:bg-teal-500 disabled:opacity-50 text-white text-xs font-semibold whitespace-nowrap cursor-pointer"
-              >
-                <Server className="w-4 h-4" />
-                <span>Connect Bridge</span>
-              </button>
+            <div className="space-y-2">
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  type="text"
+                  value={bridgeUrl}
+                  onChange={(e) => setBridgeUrl(e.target.value)}
+                  placeholder="ws://127.0.0.1:8765"
+                  className="flex-1 h-11 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-500"
+                />
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => handleConnectBridge()}
+                  className="inline-flex items-center justify-center gap-1.5 h-11 px-4 rounded-xl bg-slate-900 dark:bg-teal-600 hover:bg-slate-800 dark:hover:bg-teal-500 disabled:opacity-50 text-white text-xs font-semibold whitespace-nowrap cursor-pointer"
+                >
+                  <Server className="w-4 h-4" />
+                  <span>Connect Bridge</span>
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                <button
+                  type="button"
+                  onClick={handleDownloadBridgeScript}
+                  className="inline-flex items-center gap-1 font-medium text-teal-700 dark:text-teal-400 hover:underline cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Download mesburn-bridge.mjs (all 12 IC families)</span>
+                </button>
+                <code className="font-mono text-[10px]">npm i ws &amp;&amp; node mesburn-bridge.mjs</code>
+              </div>
             </div>
           ) : (
             <div className="space-y-2">

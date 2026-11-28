@@ -37,8 +37,58 @@ for (const tag of permissions) {
   }
 }
 
+// Register USB_DEVICE_ATTACHED intent-filter + device filter XML on MainActivity
+// so Android auto-detects and prompts for all 13 USB-OTG programmers when plugged in
+if (!manifest.includes('android.hardware.usb.action.USB_DEVICE_ATTACHED')) {
+  const usbActivityBlock = `            <intent-filter>
+                <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
+            </intent-filter>
+            <meta-data
+                android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED"
+                android:resource="@xml/usb_device_filter" />
+        </activity>`;
+  manifest = manifest.replace('</activity>', usbActivityBlock);
+}
+
 fs.writeFileSync(manifestPath, manifest, 'utf8');
-console.log('[APK Config] Patched AndroidManifest.xml (USB-OTG host + LAN Wi-Fi permissions).');
+
+// 1b. Write res/xml/usb_device_filter.xml covering all 13 MES Burn programmers & USB-UART bridges
+const xmlDir = path.join(resDir, 'xml');
+fs.mkdirSync(xmlDir, { recursive: true });
+const usbDeviceFilterXml = `<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Texas Instruments XDS110 (0451:BEF3 / BEF4) & XDS100 -->
+    <usb-device vendor-id="1105" />
+    <!-- FTDI FT2232 / XDS100v2 / XDS100v3 / OpenOCD / USB-UART (0403) -->
+    <usb-device vendor-id="1027" />
+    <!-- STMicroelectronics ST-LINK V2 / V2-1 / V3 (0483) -->
+    <usb-device vendor-id="1155" />
+    <!-- WCH CH341A / CH340 / MesDown / WCH-Link (1A86) -->
+    <usb-device vendor-id="6790" />
+    <!-- Renesas EZ-CUBE / E2 Lite / EZ-CUBE3 (045B) -->
+    <usb-device vendor-id="1115" />
+    <!-- SEGGER J-Link (1366) -->
+    <usb-device vendor-id="4966" />
+    <!-- ARM CMSIS-DAP / DAPLink (0D28) -->
+    <usb-device vendor-id="3368" />
+    <!-- Eastsoft ES-Link II (30CC) -->
+    <usb-device vendor-id="12492" />
+    <!-- Fortior FU68xx Writer / SinOne (1B3F) -->
+    <usb-device vendor-id="6975" />
+    <!-- Silicon Labs CP210x USB-UART (10C4) -->
+    <usb-device vendor-id="4292" />
+    <!-- Prolific PL2303 USB-UART (067B) -->
+    <usb-device vendor-id="1659" />
+    <!-- Keil ULINK / CMSIS-DAP (C251) -->
+    <usb-device vendor-id="49745" />
+    <!-- V-USB / Generic CMSIS-DAP (16C0) -->
+    <usb-device vendor-id="5824" />
+    <!-- OpenMoko / Black Magic / CMSIS-DAP (1D50) -->
+    <usb-device vendor-id="7504" />
+</resources>
+`;
+fs.writeFileSync(path.join(xmlDir, 'usb_device_filter.xml'), usbDeviceFilterXml, 'utf8');
+console.log('[APK Config] Patched AndroidManifest.xml + res/xml/usb_device_filter.xml (all 13 USB-OTG programmers).');
 
 // 2. Fix Android status bar overlap (disable fullscreen / edge-to-edge overlap on Android 10-16+)
 const valuesDir = path.join(resDir, 'values');
@@ -971,11 +1021,30 @@ import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Set;
 
 @CapacitorPlugin(name = "NativeUsbOtg")
 public class NativeUsbPlugin extends Plugin {
     private static final String ACTION_USB_PERMISSION = "com.mesburn.mobile.USB_PERMISSION";
+    private static final Set<Integer> KNOWN_PROGRAMMER_VIDS = new HashSet<>(Arrays.asList(
+        0x0451, // TI XDS110 / XDS100
+        0x0403, // FTDI XDS100v2/v3 / OpenOCD / UART
+        0x0483, // ST-LINK V2 / V2-1 / V3
+        0x1A86, // WCH CH341A / CH340 / MesDown / WCH-Link
+        0x045B, // Renesas EZ-CUBE / E2 Lite / EZ-CUBE3
+        0x1366, // SEGGER J-Link
+        0x0D28, // ARM CMSIS-DAP / DAPLink
+        0x30CC, // Eastsoft ES-Link II
+        0x1B3F, // Fortior FU68xx / SinOne
+        0x10C4, // Silicon Labs CP210x
+        0x067B, // Prolific PL2303
+        0xC251, // Keil ULINK
+        0x16C0, // V-USB / CMSIS-DAP
+        0x1D50  // OpenMoko / Black Magic
+    ));
 
     private UsbDevice activeDevice;
     private UsbDeviceConnection activeConnection;
@@ -983,9 +1052,68 @@ public class NativeUsbPlugin extends Plugin {
     private UsbEndpoint bulkOut;
     private UsbEndpoint bulkIn;
     private BroadcastReceiver pendingReceiver;
+    private BroadcastReceiver hotplugReceiver;
 
     private UsbManager getUsbManager() {
         return (UsbManager) getContext().getSystemService(Context.USB_SERVICE);
+    }
+
+    private JSObject serializeDevice(UsbManager manager, UsbDevice dev) {
+        JSObject item = new JSObject();
+        item.put("deviceName", dev.getDeviceName());
+        item.put("vendorId", dev.getVendorId());
+        item.put("productId", dev.getProductId());
+        item.put("manufacturerName", dev.getManufacturerName() != null ? dev.getManufacturerName() : "");
+        item.put("productName", dev.getProductName() != null ? dev.getProductName() : "");
+        boolean hasPerm = manager != null && manager.hasPermission(dev);
+        item.put("hasPermission", hasPerm);
+        if (hasPerm) {
+            try {
+                item.put("serialNumber", dev.getSerialNumber() != null ? dev.getSerialNumber() : "");
+            } catch (SecurityException ignored) {
+            }
+        }
+        return item;
+    }
+
+    @SuppressWarnings("deprecation")
+    private UsbDevice extractUsbDevice(Intent intent) {
+        if (intent == null) return null;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice.class);
+        }
+        return intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
+    }
+
+    @Override
+    public void load() {
+        super.load();
+        Context ctx = getContext();
+        if (ctx == null || hotplugReceiver != null) return;
+
+        hotplugReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                if (intent == null) return;
+                String action = intent.getAction();
+                UsbDevice dev = extractUsbDevice(intent);
+                if (dev == null) return;
+                UsbManager manager = getUsbManager();
+                if (UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(action)) {
+                    notifyListeners("usbAttached", serializeDevice(manager, dev));
+                } else if (UsbManager.ACTION_USB_DEVICE_DETACHED.equals(action)) {
+                    if (activeDevice != null && dev.getDeviceName().equals(activeDevice.getDeviceName())) {
+                        closeActive();
+                    }
+                    notifyListeners("usbDetached", serializeDevice(manager, dev));
+                }
+            }
+        };
+
+        IntentFilter filter = new IntentFilter();
+        filter.addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED);
+        filter.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);
+        ContextCompat.registerReceiver(ctx, hotplugReceiver, filter, ContextCompat.RECEIVER_EXPORTED);
     }
 
     private synchronized void closeActive() {
@@ -1015,21 +1143,7 @@ public class NativeUsbPlugin extends Plugin {
         if (manager != null) {
             HashMap<String, UsbDevice> map = manager.getDeviceList();
             for (UsbDevice dev : map.values()) {
-                JSObject item = new JSObject();
-                item.put("deviceName", dev.getDeviceName());
-                item.put("vendorId", dev.getVendorId());
-                item.put("productId", dev.getProductId());
-                item.put("manufacturerName", dev.getManufacturerName() != null ? dev.getManufacturerName() : "");
-                item.put("productName", dev.getProductName() != null ? dev.getProductName() : "");
-                boolean hasPerm = manager.hasPermission(dev);
-                item.put("hasPermission", hasPerm);
-                if (hasPerm) {
-                    try {
-                        item.put("serialNumber", dev.getSerialNumber() != null ? dev.getSerialNumber() : "");
-                    } catch (SecurityException ignored) {
-                    }
-                }
-                list.put(item);
+                list.put(serializeDevice(manager, dev));
             }
         }
         JSObject ret = new JSObject();
@@ -1054,6 +1168,15 @@ public class NativeUsbPlugin extends Plugin {
         UsbDevice target = (requestedName != null && !requestedName.isEmpty())
             ? devices.get(requestedName)
             : null;
+        if (target == null) {
+            // Prioritize known programmer VIDs over generic hubs/accessories
+            for (UsbDevice candidate : devices.values()) {
+                if (KNOWN_PROGRAMMER_VIDS.contains(candidate.getVendorId())) {
+                    target = candidate;
+                    break;
+                }
+            }
+        }
         if (target == null) {
             target = devices.values().iterator().next();
         }
@@ -1106,12 +1229,22 @@ public class NativeUsbPlugin extends Plugin {
         }
     }
 
+    private void unregisterHotplugReceiver() {
+        if (hotplugReceiver != null) {
+            try {
+                getContext().unregisterReceiver(hotplugReceiver);
+            } catch (Exception ignored) {
+            }
+            hotplugReceiver = null;
+        }
+    }
+
     private synchronized void openAndResolve(UsbManager manager, UsbDevice dev, PluginCall call) {
         closeActive();
-        UsbDeviceConnection conn = manager.openDevice(dev);
-        if (conn == null) {
-            call.reject("Failed to open Android USB-OTG device.");
-            return;
+        UsbDeviceConnection conn = null;
+        try {
+            conn = manager.openDevice(dev);
+        } catch (Exception ignored) {
         }
 
         UsbInterface chosenIface = null;
@@ -1142,8 +1275,12 @@ public class NativeUsbPlugin extends Plugin {
         }
 
         boolean claimed = false;
-        if (chosenIface != null) {
-            claimed = conn.claimInterface(chosenIface, true);
+        if (conn != null && chosenIface != null) {
+            try {
+                claimed = conn.claimInterface(chosenIface, true);
+            } catch (Exception ignored) {
+                claimed = false;
+            }
         }
 
         activeDevice = dev;
@@ -1152,16 +1289,7 @@ public class NativeUsbPlugin extends Plugin {
         bulkOut = chosenOut;
         bulkIn = chosenIn;
 
-        JSObject ret = new JSObject();
-        ret.put("deviceName", dev.getDeviceName());
-        ret.put("vendorId", dev.getVendorId());
-        ret.put("productId", dev.getProductId());
-        ret.put("manufacturerName", dev.getManufacturerName() != null ? dev.getManufacturerName() : "");
-        ret.put("productName", dev.getProductName() != null ? dev.getProductName() : "");
-        try {
-            ret.put("serialNumber", dev.getSerialNumber() != null ? dev.getSerialNumber() : "");
-        } catch (SecurityException ignored) {
-        }
+        JSObject ret = serializeDevice(manager, dev);
         ret.put("hasPermission", true);
         ret.put("interfaceClaimed", claimed);
         if (chosenOut != null) ret.put("epOut", chosenOut.getEndpointNumber());
@@ -1244,6 +1372,7 @@ public class NativeUsbPlugin extends Plugin {
     @Override
     protected void handleOnDestroy() {
         unregisterPendingReceiver();
+        unregisterHotplugReceiver();
         closeActive();
         super.handleOnDestroy();
     }

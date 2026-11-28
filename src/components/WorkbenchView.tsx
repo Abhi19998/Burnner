@@ -48,6 +48,7 @@ import {
   type QuotaEntry,
 } from '../lib/storage';
 import type { Translations } from '../lib/i18n';
+import { base64ToUint8 } from '../lib/webConnect';
 import { useToast } from './ToastProvider';
 
 interface ConsoleEntry {
@@ -397,6 +398,7 @@ export function WorkbenchView({
             chipName: selectedChip.name,
             family: selectedChip.family,
             desktopTool: selectedChip.desktopTool,
+            flashBytes: selectedChip.flashBytes,
             fileName: firmware.fileName,
             firmwareBase64: toBase64(
               firmware.xmlText ? new TextEncoder().encode(firmware.xmlText) : firmware.binary
@@ -407,6 +409,7 @@ export function WorkbenchView({
           addLog
         );
         const elapsed = Math.round(performance.now() - t0);
+        if (!res.success) setProgress(0);
 
         if (res.success && quotaEntry) {
           const updated = consumeQuotaBurn(quotaEntry.packageKey);
@@ -436,11 +439,13 @@ export function WorkbenchView({
             : res.message,
         });
       } else {
+        setProgress(0);
         const msg = `Direct ${connectedDevice.transport} flashing is only open-protocol for 24Cxx EEPROM (CH341A). Switch to Windows PC Bridge to invoke ${selectedChip.desktopTool} for ${selectedChip.name}.`;
         addLog(msg, 'warn');
         notify({ kind: 'warn', title: 'PC Bridge Required', detail: msg });
       }
     } catch (err) {
+      setProgress(0);
       const msg = err instanceof Error ? err.message : 'Burn & Verify failed.';
       addLog(msg, 'error');
       notify({ kind: 'burn-fail', title: `BURN FAILED · ${selectedChip.name}`, detail: msg });
@@ -493,10 +498,26 @@ export function WorkbenchView({
             chipName: selectedChip.name,
             family: selectedChip.family,
             desktopTool: selectedChip.desktopTool,
+            flashBytes: selectedChip.flashBytes,
           },
           setProgress,
           addLog
         );
+        if (!res.success) setProgress(0);
+        if (res.success && res.readbackBase64) {
+          try {
+            const bytes = base64ToUint8(res.readbackBase64);
+            setReadbackBuffer(bytes);
+            setHexSource('readback');
+            setHexOffset(0);
+            if (firmware) {
+              const diff = await compareReadbackBytes(firmware.binary, bytes);
+              setReadbackDiff(diff);
+            }
+          } catch {
+            // ignore decode error
+          }
+        }
         addLog(res.message, res.success ? 'success' : 'error');
         notify({
           kind: res.success ? 'burn-pass' : 'burn-fail',
@@ -504,9 +525,11 @@ export function WorkbenchView({
           detail: res.checksum || res.message,
         });
       } else {
+        setProgress(0);
         addLog(`Switch to PC Bridge to read ${selectedChip.name} via ${selectedChip.desktopTool}.`, 'warn');
       }
     } catch (err) {
+      setProgress(0);
       const msg = err instanceof Error ? err.message : 'Read failed.';
       addLog(msg, 'error');
       notify({ kind: 'burn-fail', title: `Read Failed · ${selectedChip.name}`, detail: msg });
@@ -550,10 +573,12 @@ export function WorkbenchView({
             chipName: selectedChip.name,
             family: selectedChip.family,
             desktopTool: selectedChip.desktopTool,
+            flashBytes: selectedChip.flashBytes,
           },
           setProgress,
           addLog
         );
+        if (!res.success) setProgress(0);
         addLog(res.message, res.success ? 'success' : 'error');
         notify({
           kind: res.success ? 'burn-pass' : 'burn-fail',
@@ -561,9 +586,11 @@ export function WorkbenchView({
           detail: res.message,
         });
       } else {
+        setProgress(0);
         addLog(`Switch to PC Bridge to erase ${selectedChip.name}.`, 'warn');
       }
     } catch (err) {
+      setProgress(0);
       const msg = err instanceof Error ? err.message : 'Erase failed.';
       addLog(msg, 'error');
       notify({ kind: 'burn-fail', title: `Erase Failed · ${selectedChip.name}`, detail: msg });

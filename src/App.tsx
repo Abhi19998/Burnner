@@ -173,11 +173,21 @@ function AppShell() {
                 chipName: chip.name,
                 family: chip.family,
                 desktopTool: chip.desktopTool,
+                flashBytes: chip.flashBytes,
               },
               forwardProgress,
               forwardLog
             );
             const elapsed = Math.round(performance.now() - t0);
+            let readBytes: Uint8Array | undefined;
+            if (res.success && res.readbackBase64) {
+              try {
+                readBytes = base64ToUint8(res.readbackBase64);
+                setReadbackBuffer(readBytes);
+              } catch {
+                // ignore decode error
+              }
+            }
             webConnectClient.sendRemoteResult({
               requestId: req.requestId,
               toPeerId: req.fromPeerId,
@@ -186,6 +196,7 @@ function AppShell() {
               message: res.message,
               durationMs: elapsed,
               checksumHex: res.checksum,
+              dataBytes: readBytes,
             });
           } else {
             webConnectClient.sendRemoteResult({
@@ -248,6 +259,7 @@ function AppShell() {
               chipName: chip.name,
               family: chip.family,
               desktopTool: chip.desktopTool,
+              flashBytes: chip.flashBytes,
               fileName: req.fileName || firmwareRef.current?.fileName || 'firmware.bin',
               firmwareBase64: req.firmwareBase64,
             },
