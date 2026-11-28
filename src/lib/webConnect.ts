@@ -103,6 +103,11 @@ export function isLocalhostHostname(hostname: string): boolean {
   return h === 'localhost' || h === '127.0.0.1' || h === '[::1]' || h === '::1';
 }
 
+export function isLocalOnlyHost(hostname: string): boolean {
+  const clean = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  return isPrivateLanHostname(clean) || isLocalhostHostname(clean);
+}
+
 export function isOpenedViaLanIp(): boolean {
   if (typeof window === 'undefined') return false;
   return isPrivateLanHostname(window.location.hostname);
@@ -215,6 +220,18 @@ export async function fetchWebConnectNetworkInfo(): Promise<WebConnectNetworkInf
     }
   }
 
+  // Never call any external/internet server — only query local LAN IP or localhost
+  const currentHost = typeof window !== 'undefined' ? window.location.hostname : '';
+  if (!isLocalOnlyHost(currentHost)) {
+    return {
+      lanIps: [],
+      port: 8080,
+      activeRooms: 0,
+      isNativeAndroidServer: false,
+      serverRunning: false,
+    };
+  }
+
   try {
     const res = await fetch('/api/webconnect/info', { cache: 'no-store' });
     if (!res.ok) {
@@ -222,9 +239,10 @@ export async function fetchWebConnectNetworkInfo(): Promise<WebConnectNetworkInf
     }
     const data = (await res.json()) as Partial<WebConnectNetworkInfo>;
     const serverIps = Array.isArray(data.lanIps)
-      ? data.lanIps.filter((x): x is string => typeof x === 'string' && !x.startsWith('169.254.'))
+      ? data.lanIps.filter(
+          (x): x is string => typeof x === 'string' && isPrivateLanHostname(x)
+        )
       : [];
-    const currentHost = typeof window !== 'undefined' ? window.location.hostname : '';
     if (serverIps.length === 0 && isPrivateLanHostname(currentHost)) {
       serverIps.push(currentHost);
     }
@@ -237,7 +255,6 @@ export async function fetchWebConnectNetworkInfo(): Promise<WebConnectNetworkInf
       serverRunning: true,
     };
   } catch {
-    const currentHost = typeof window !== 'undefined' ? window.location.hostname : '';
     return {
       lanIps: isPrivateLanHostname(currentHost) ? [currentHost] : [],
       port: Number(window.location.port) || 3000,
@@ -255,16 +272,15 @@ export function buildWebConnectUrls(
   allLanUrls: string[];
   remoteOriginUrl: string | null;
 } {
-  const port = info?.port || (typeof window !== 'undefined' ? Number(window.location.port) : 0) || 3000;
-  const allLanUrls = (info?.lanIps ?? []).map((ip) => `http://${ip}:${port}`);
-  let remoteOriginUrl: string | null = null;
-  if (typeof window !== 'undefined' && !isLocalhostHostname(window.location.hostname)) {
-    remoteOriginUrl = window.location.origin;
-  }
+  const port = info?.port || (typeof window !== 'undefined' ? Number(window.location.port) : 0) || 8080;
+  const allLanUrls = (info?.lanIps ?? [])
+    .filter((ip) => isPrivateLanHostname(ip))
+    .map((ip) => `http://${ip}:${port}`);
   return {
     primaryLanUrl: allLanUrls[0] ?? null,
     allLanUrls,
-    remoteOriginUrl,
+    // Strictly offline local Wi-Fi only — never advertise external/cloud server URLs
+    remoteOriginUrl: null,
   };
 }
 
@@ -343,6 +359,21 @@ export class WebConnectClient {
     if (!this.shouldReconnect) return;
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = this.wsUrlOverride || `${proto}//${window.location.host}/ws/webconnect`;
+
+    // Hard offline-only security guard: never connect to any remote/internet server
+    try {
+      const parsed = new URL(wsUrl);
+      if (!isLocalOnlyHost(parsed.hostname)) {
+        this.shouldReconnect = false;
+        this.handlers.onStatusChange?.('off');
+        return;
+      }
+    } catch {
+      this.shouldReconnect = false;
+      this.handlers.onStatusChange?.('off');
+      return;
+    }
+
     this.handlers.onStatusChange?.(this.reconnectAttempts > 0 ? 'reconnecting' : 'connecting');
 
     try {

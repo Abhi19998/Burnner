@@ -337,6 +337,11 @@ public class WebConnectHttpServer {
                         continue;
                     }
                     String name = iface.getName() != null ? iface.getName().toLowerCase(Locale.US) : "";
+                    // Strictly ignore cellular, VPN, and virtual interfaces — offline local Wi-Fi / Hotspot LAN only
+                    if (name.contains("rmnet") || name.contains("ccmni") || name.contains("pdp")
+                            || name.contains("tun") || name.contains("ppp") || name.contains("dummy")) {
+                        continue;
+                    }
                     Enumeration<InetAddress> addrs = iface.getInetAddresses();
                     while (addrs.hasMoreElements()) {
                         InetAddress addr = addrs.nextElement();
@@ -345,6 +350,10 @@ public class WebConnectHttpServer {
                         }
                         String ip = addr.getHostAddress();
                         if (ip == null || ip.startsWith("127.") || ip.startsWith("169.254.")) continue;
+                        boolean isPrivateLan = ip.startsWith("192.168.")
+                                || ip.startsWith("10.")
+                                || ip.matches("^172\\\\.(1[6-9]|2\\\\d|3[0-1])\\\\..*");
+                        if (!isPrivateLan) continue;
                         candidates.add(new String[]{name, ip});
                     }
                 }

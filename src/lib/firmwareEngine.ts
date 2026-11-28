@@ -1432,4 +1432,1004 @@ export async function decryptAnyFile(
   };
 }
 
+const KNOWN_DES_KEYS: string[] = [
+  DEFAULT_DES_KEY, // '32310564' (MES Burn official default)
+  '12345678',
+  '00000000',
+  '88888888',
+  '87654321',
+  '11111111',
+  '66666666',
+  '99999999',
+  '01234567',
+  '12341234',
+  '12344321',
+  '11223344',
+  '55667788',
+  '94999499',
+  '32310565',
+  'password',
+  'mesburn1',
+  'ABCDEFGH',
+  'abcdefgh',
+  'AABBCCDD',
+  'FFFFFFFF',
+  '20232023',
+  '20242024',
+  '20252025',
+  '20262026',
+];
+
+const KNOWN_AES_KEYS: string[] = [
+  '1234567890123456',
+  '0000000000000000',
+  '0123456789ABCDEF',
+  '3231056432310564',
+  DEFAULT_DES_KEY,
+  '12345678',
+  'password',
+  'admin123',
+];
+
+const SAVED_KEYS_STORAGE = 'mesburn_saved_decrypt_keys_v1';
+
+export function loadRememberedDecryptKeys(): string[] {
+  try {
+    const raw = localStorage.getItem(SAVED_KEYS_STORAGE);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string' && x.length > 0) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function rememberDecryptKey(key: string): void {
+  const trimmed = key.trim();
+  if (!trimmed || trimmed.length > 128) return;
+  try {
+    const existing = loadRememberedDecryptKeys().filter((k) => k !== trimmed);
+    const updated = [trimmed, ...existing].slice(0, 20);
+    localStorage.setItem(SAVED_KEYS_STORAGE, JSON.stringify(updated));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function scoreDecryptedBytesQuality(bytes: Uint8Array): { score: number; reason: string } {
+  if (bytes.length === 0) return { score: 0, reason: '' };
+
+  // Check well-known binary magic signatures
+  if (bytes.length >= 4) {
+    if (bytes[0] === 0x7f && bytes[1] === 0x45 && bytes[2] === 0x4c && bytes[3] === 0x46) {
+      return { score: 95, reason: 'ELF firmware binary header' };
+    }
+    if (bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04) {
+      return { score: 95, reason: 'ZIP archive header' };
+    }
+    if (bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46) {
+      return { score: 95, reason: 'PDF header' };
+    }
+    if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+      return { score: 95, reason: 'PNG image header' };
+    }
+  }
+
+  // Check ARM Cortex-M vector table signature (Initial SP in 0x2000xxxx SRAM, Reset_Handler in 0x0800xxxx / 0x0000xxxx Flash with Thumb bit 1)
+  if (bytes.length >= 16) {
+    const sp = (bytes[0] | (bytes[1] << 8) | (bytes[2] << 16) | (bytes[3] << 24)) >>> 0;
+    const reset = (bytes[4] | (bytes[5] << 8) | (bytes[6] << 16) | (bytes[7] << 24)) >>> 0;
+    const spLooksSram = sp >= 0x20000400 && sp <= 0x20100000 && (sp & 0x3) === 0;
+    const resetLooksFlash =
+      ((reset >= 0x08000001 && reset <= 0x08200000) || (reset >= 0x00000041 && reset <= 0x00200000)) &&
+      (reset & 0x1) === 1;
+    if (spLooksSram && resetLooksFlash) {
+      return { score: 80, reason: 'ARM Cortex-M vector table' };
+    }
+  }
+
+  if (isLikelyUtf8Text(bytes)) {
+    const sample = new TextDecoder('utf-8', { fatal: false }).decode(bytes.subarray(0, Math.min(bytes.length, 4096)));
+    const lines = sample.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    if (lines.length >= 1 && /^:[0-9A-Fa-f]{10,}$/.test(lines[0])) {
+      return { score: 100, reason: 'Intel HEX firmware records' };
+    }
+    if (lines.length >= 1 && /^S[0-9][0-9A-Fa-f]{6,}$/.test(lines[0])) {
+      return { score: 100, reason: 'Motorola S-Record firmware' };
+    }
+    if (sample.includes('<programData>') || sample.trimStart().startsWith('<?xml')) {
+      return { score: 100, reason: 'XML firmware document' };
+    }
+    // Check high ASCII printability ratio
+    let cleanAscii = 0;
+    const n = Math.min(bytes.length, 1024);
+    for (let i = 0; i < n; i++) {
+      const b = bytes[i];
+      if ((b >= 0x20 && b <= 0x7e) || b === 0x09 || b === 0x0a || b === 0x0d) cleanAscii++;
+    }
+    if (n >= 8 && cleanAscii / n >= 0.96) {
+      return { score: 75, reason: 'Clean UTF-8 / ASCII text' };
+    }
+  }
+
+  return { score: 0, reason: '' };
+}
+
+function scoreMesDesKey(encLines: string[], candidateKey: string): number {
+  const probeLines = encLines.slice(0, Math.min(encLines.length, 14));
+  const decLines: string[] = [];
+  let validCount = 0;
+
+  for (const line of probeLines) {
+    try {
+      const dec = desDecryptLine(line, candidateKey);
+      if (dec.length > 0 && !dec.includes('\ufffd')) {
+        // Check printable ASCII ratio of decrypted line
+        let printable = 0;
+        for (let i = 0; i < dec.length; i++) {
+          const c = dec.charCodeAt(i);
+          if ((c >= 0x20 && c <= 0x7e) || c === 0x09 || c === 0x0a || c === 0x0d) printable++;
+        }
+        if (printable / dec.length >= 0.9) {
+          validCount++;
+          decLines.push(dec.trim());
+        } else {
+          decLines.push('');
+        }
+      } else {
+        decLines.push('');
+      }
+    } catch {
+      decLines.push('');
+    }
+  }
+
+  if (validCount === 0) return 0;
+
+  let score = 0;
+  const line0 = decLines[0] ?? '';
+  const line1 = decLines[1] ?? '';
+  const line2 = decLines[2] ?? '';
+
+  if (/^\d{15,20}$/.test(line0)) score += 45; // .NET DateTime ticks
+  if (/^\d{1,7}$/.test(line1)) score += 15; // Burn quota
+  if (line2 && findChipByName(line2)) score += 35; // Exact known IC name
+  else if (/^[A-Za-z0-9_\- .]{3,28}$/.test(line2)) score += 10;
+
+  const hasHexRecord = decLines.some((l) => /^:[0-9A-Fa-f]{10,}$/.test(l));
+  const hasSrecRecord = decLines.some((l) => /^S[0-9][0-9A-Fa-f]{6,}$/.test(l));
+  const hasXml = decLines.some((l) => l.includes('<?xml') || l.includes('<programData') || l.includes('InEE_'));
+  if (hasHexRecord || hasSrecRecord || hasXml) score += 40;
+
+  const ratio = validCount / probeLines.length;
+  if (ratio >= 0.85 && probeLines.length >= 4) score += 20;
+
+  return score;
+}
+
+export interface AutoDetectDecryptResult {
+  matched: boolean;
+  detectedAlgorithm: DecryptAlgorithm;
+  detectedKey: string;
+  detectedKeyFormat: DecryptKeyFormat;
+  detectionSummary: string;
+  result: DecryptedFileResult | null;
+  suggestedHint?: string;
+}
+
+export async function autoDetectDecryptFile(
+  file: File,
+  fallbackChip: ChipSpec,
+  preferredKey?: string
+): Promise<AutoDetectDecryptResult> {
+  const rawBuffer = new Uint8Array(await file.arrayBuffer());
+  if (rawBuffer.length === 0) {
+    throw new Error(`"${file.name}" is empty.`);
+  }
+
+  const remembered = loadRememberedDecryptKeys();
+  const desCandidates = Array.from(
+    new Set([
+      ...(preferredKey && preferredKey.trim() ? [preferredKey.trim()] : []),
+      ...remembered.filter((k) => k.length <= 16),
+      ...KNOWN_DES_KEYS,
+    ])
+  );
+  const aesCandidates = Array.from(
+    new Set([
+      ...(preferredKey && preferredKey.trim() ? [preferredKey.trim()] : []),
+      ...remembered,
+      ...KNOWN_AES_KEYS,
+    ])
+  );
+
+  const rawText = new TextDecoder('utf-8', { fatal: false }).decode(rawBuffer);
+  const nonEmptyLines = rawText
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+
+  const b64LineRegex = /^[A-Za-z0-9+/]{8,}={0,2}$/;
+  const b64LineCount = nonEmptyLines
+    .slice(0, 20)
+    .filter((l) => l.length % 4 === 0 && b64LineRegex.test(l)).length;
+  const looksLikeMesBase64Lines =
+    nonEmptyLines.length >= 2 && b64LineCount / Math.min(nonEmptyLines.length, 20) >= 0.7;
+
+  // 1. Probe MES Burn line-by-line DES-CBC (.MEG / .MEC / line-encrypted DES)
+  if (looksLikeMesBase64Lines) {
+    let bestKey: string | null = null;
+    let bestScore = 0;
+    for (const candidate of desCandidates) {
+      const s = scoreMesDesKey(nonEmptyLines, candidate);
+      if (s > bestScore) {
+        bestScore = s;
+        bestKey = candidate;
+        if (s >= 90) break; // Unmistakable MES Burn header + payload match
+      }
+    }
+
+    if (bestKey && bestScore >= 45) {
+      const decrypted = await decryptEncryptedFile(file, fallbackChip, bestKey);
+      rememberDecryptKey(bestKey);
+      return {
+        matched: true,
+        detectedAlgorithm: 'MES_DES_LINES',
+        detectedKey: bestKey,
+        detectedKeyFormat: 'utf8',
+        detectionSummary: `Auto-detected MES Burn DES-CBC (.MEG/.MEC) with key "${bestKey}"`,
+        result: decrypted,
+      };
+    }
+  }
+
+  // 2. Check for OpenSSL `Salted__` AES-CBC passphrase container (raw or Base64)
+  const b64Whole = looksLikeBase64Text(rawBuffer);
+  let rawOrDecoded = rawBuffer;
+  if (b64Whole) {
+    try {
+      const binStr = atob(b64Whole.slice(0, Math.min(b64Whole.length, 64)));
+      const head = new Uint8Array(binStr.length);
+      for (let i = 0; i < binStr.length; i++) head[i] = binStr.charCodeAt(i);
+      if (binStr.startsWith('Salted__')) {
+        rawOrDecoded = head;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  const hasSaltedHeader =
+    rawOrDecoded.length >= 16 &&
+    rawOrDecoded[0] === 0x53 &&
+    rawOrDecoded[1] === 0x61 &&
+    rawOrDecoded[2] === 0x6c &&
+    rawOrDecoded[3] === 0x74 &&
+    rawOrDecoded[4] === 0x65 &&
+    rawOrDecoded[5] === 0x64 &&
+    rawOrDecoded[6] === 0x5f &&
+    rawOrDecoded[7] === 0x5f;
+
+  if (hasSaltedHeader) {
+    for (const pass of aesCandidates) {
+      try {
+        const res = await decryptAnyFile(file, {
+          algorithm: 'AES_CBC',
+          key: pass,
+          keyFormat: 'passphrase',
+          padding: 'pkcs7',
+          inputIsBase64: 'auto',
+          fallbackChip,
+        });
+        const q = scoreDecryptedBytesQuality(res.binary);
+        if (q.score >= 70) {
+          rememberDecryptKey(pass);
+          return {
+            matched: true,
+            detectedAlgorithm: 'AES_CBC',
+            detectedKey: pass,
+            detectedKeyFormat: 'passphrase',
+            detectionSummary: `Auto-detected OpenSSL AES-CBC (Passphrase "${pass}" · ${q.reason})`,
+            result: res,
+          };
+        }
+      } catch {
+        // try next passphrase
+      }
+    }
+    return {
+      matched: false,
+      detectedAlgorithm: 'AES_CBC',
+      detectedKey: preferredKey ?? '',
+      detectedKeyFormat: 'passphrase',
+      detectionSummary: 'Detected OpenSSL Salted__ AES-CBC encrypted file',
+      result: null,
+      suggestedHint:
+        'Detected OpenSSL Salted__ AES-CBC container, but it uses a custom passphrase. Enter your passphrase and click Decrypt File Now.',
+    };
+  }
+
+  // 3. Probe whole-file symmetric ciphers (DES-CBC, AES-CBC, AES-ECB, 3DES-CBC) with known/remembered keys
+  const cipherLen = b64Whole ? Math.floor((b64Whole.replace(/=+$/, '').length * 3) / 4) : rawBuffer.length;
+  const symmetricTrials: Array<{ algo: DecryptAlgorithm; keys: string[] }> = [];
+  if (cipherLen >= 16 && cipherLen % 16 === 0) {
+    symmetricTrials.push({ algo: 'AES_CBC', keys: aesCandidates });
+    symmetricTrials.push({ algo: 'AES_ECB', keys: aesCandidates });
+  }
+  if (cipherLen >= 8 && cipherLen % 8 === 0) {
+    symmetricTrials.push({ algo: 'DES_CBC_RAW', keys: desCandidates.slice(0, 12) });
+    symmetricTrials.push({ algo: 'TRIPLE_DES_CBC', keys: aesCandidates.slice(0, 6) });
+  }
+
+  for (const trial of symmetricTrials) {
+    for (const candidateKey of trial.keys) {
+      for (const pad of ['pkcs7', 'nopadding'] as DecryptPadding[]) {
+        try {
+          const res = await decryptAnyFile(file, {
+            algorithm: trial.algo,
+            key: candidateKey,
+            keyFormat: 'utf8',
+            padding: pad,
+            inputIsBase64: 'auto',
+            fallbackChip,
+          });
+          const q = scoreDecryptedBytesQuality(res.binary);
+          if (q.score >= 75) {
+            rememberDecryptKey(candidateKey);
+            return {
+              matched: true,
+              detectedAlgorithm: trial.algo,
+              detectedKey: candidateKey,
+              detectedKeyFormat: 'utf8',
+              detectionSummary: `Auto-detected ${trial.algo.replace(/_/g, '-')} with key "${candidateKey}" (${q.reason})`,
+              result: res,
+            };
+          }
+        } catch {
+          // continue probing
+        }
+      }
+    }
+  }
+
+  // 4. Probe 1-byte XOR scrambling (0x01..0xFF) if file isn't already clean plaintext
+  const originalQuality = scoreDecryptedBytesQuality(rawBuffer);
+  if (originalQuality.score < 70) {
+    const sampleLen = Math.min(rawBuffer.length, 256);
+    const sampleBuf = new Uint8Array(sampleLen);
+    let bestXorByte = -1;
+    let bestXorScore = 0;
+    let bestXorReason = '';
+
+    for (let k = 1; k <= 255; k++) {
+      for (let i = 0; i < sampleLen; i++) {
+        sampleBuf[i] = rawBuffer[i] ^ k;
+      }
+      const q = scoreDecryptedBytesQuality(sampleBuf);
+      if (q.score > bestXorScore) {
+        bestXorScore = q.score;
+        bestXorByte = k;
+        bestXorReason = q.reason;
+        if (q.score >= 95) break;
+      }
+    }
+
+    if (bestXorByte > 0 && bestXorScore >= 75) {
+      const hexKey = bestXorByte.toString(16).toUpperCase().padStart(2, '0');
+      const res = await decryptAnyFile(file, {
+        algorithm: 'XOR_KEY',
+        key: hexKey,
+        keyFormat: 'hex',
+        fallbackChip,
+      });
+      return {
+        matched: true,
+        detectedAlgorithm: 'XOR_KEY',
+        detectedKey: hexKey,
+        detectedKeyFormat: 'hex',
+        detectionSummary: `Auto-detected 1-byte XOR (0x${hexKey} · ${bestXorReason})`,
+        result: res,
+      };
+    }
+  }
+
+  // 5. Check for pure Base64 encoded file (when not a MES .MEG/.MEC file with unknown DES key)
+  if (b64Whole && !looksLikeMesBase64Lines) {
+    try {
+      const res = await decryptAnyFile(file, {
+        algorithm: 'BASE64_DECODE',
+        key: '',
+        keyFormat: 'utf8',
+        fallbackChip,
+      });
+      if (res.binary.length > 0) {
+        return {
+          matched: true,
+          detectedAlgorithm: 'BASE64_DECODE',
+          detectedKey: '',
+          detectedKeyFormat: 'utf8',
+          detectionSummary: `Auto-detected Base64 encoded file (${res.payloadFormat})`,
+          result: res,
+        };
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  // 6. Honest guidance when file uses a custom private key
+  if (looksLikeMesBase64Lines) {
+    return {
+      matched: false,
+      detectedAlgorithm: 'MES_DES_LINES',
+      detectedKey: preferredKey || DEFAULT_DES_KEY,
+      detectedKeyFormat: 'utf8',
+      detectionSummary: 'Detected MES Burn DES-CBC format (custom 8-char DES key required)',
+      result: null,
+      suggestedHint: `Detected MES Burn line-by-line DES-CBC format, but none of the ${desCandidates.length} known DES keys unlocked it. Enter your custom 8-character DES key and click Decrypt File Now (once unlocked, Auto-Detect will remember your key).`,
+    };
+  }
+
+  if (cipherLen >= 16 && cipherLen % 16 === 0) {
+    return {
+      matched: false,
+      detectedAlgorithm: 'AES_CBC',
+      detectedKey: preferredKey ?? '',
+      detectedKeyFormat: 'utf8',
+      detectionSummary: 'Detected 16-byte aligned encrypted binary (likely AES)',
+      result: null,
+      suggestedHint:
+        'File looks like 16-byte block-aligned ciphertext (likely AES-CBC or AES-ECB) with a custom key. Select AES-CBC/ECB, enter your key & IV, and click Decrypt File Now.',
+    };
+  }
+
+  return {
+    matched: false,
+    detectedAlgorithm: 'XOR_KEY',
+    detectedKey: preferredKey ?? '',
+    detectedKeyFormat: 'hex',
+    detectionSummary: 'Unknown custom cipher or private key required',
+    result: null,
+    suggestedHint:
+      'Could not automatically match a known cipher or default key. Choose the encryption algorithm manually and enter your key to decrypt.',
+  };
+}
+
+export function bytesToIntelHex(bytes: Uint8Array, baseAddress = 0, bytesPerLine = 16): string {
+  const lines: string[] = [];
+  let currentUpper = -1;
+
+  for (let offset = 0; offset < bytes.length; offset += bytesPerLine) {
+    const absAddr = (baseAddress + offset) >>> 0;
+    const upper = (absAddr >>> 16) & 0xffff;
+    if (upper !== currentUpper) {
+      currentUpper = upper;
+      const hi = (upper >>> 8) & 0xff;
+      const lo = upper & 0xff;
+      const cksum = (-(2 + 0 + 0 + 4 + hi + lo)) & 0xff;
+      lines.push(
+        `:02000004${upper.toString(16).toUpperCase().padStart(4, '0')}${cksum
+          .toString(16)
+          .toUpperCase()
+          .padStart(2, '0')}`
+      );
+    }
+
+    const lowAddr = absAddr & 0xffff;
+    const maxChunk = Math.min(bytesPerLine, bytes.length - offset, 0x10000 - lowAddr);
+    const addrHi = (lowAddr >>> 8) & 0xff;
+    const addrLo = lowAddr & 0xff;
+    let sum = maxChunk + addrHi + addrLo;
+    let dataHex = '';
+    for (let i = 0; i < maxChunk; i++) {
+      const b = bytes[offset + i];
+      sum += b;
+      dataHex += b.toString(16).toUpperCase().padStart(2, '0');
+    }
+    const cksum = (-sum) & 0xff;
+    lines.push(
+      `:${maxChunk.toString(16).toUpperCase().padStart(2, '0')}${lowAddr
+        .toString(16)
+        .toUpperCase()
+        .padStart(4, '0')}00${dataHex}${cksum.toString(16).toUpperCase().padStart(2, '0')}`
+    );
+
+    if (maxChunk < bytesPerLine) {
+      // Adjust loop stepping when crossing a 64KB segment boundary
+      offset -= bytesPerLine - maxChunk;
+    }
+  }
+
+  lines.push(':00000001FF');
+  return lines.join('\r\n') + '\r\n';
+}
+
+export function bytesToMotorolaS19(bytes: Uint8Array, baseAddress = 0, bytesPerLine = 16): string {
+  const lines: string[] = [];
+  const maxAddr = (baseAddress + Math.max(0, bytes.length - 1)) >>> 0;
+  const useS3 = maxAddr > 0xffffff;
+  const useS2 = !useS3 && maxAddr > 0xffff;
+  const addrBytes = useS3 ? 4 : useS2 ? 3 : 2;
+  const recType = useS3 ? 'S3' : useS2 ? 'S2' : 'S1';
+
+  // S0 header
+  const hdrText = 'MESBURN';
+  let hdrSum = 3 + hdrText.length;
+  let hdrHex = '';
+  for (let i = 0; i < hdrText.length; i++) {
+    const c = hdrText.charCodeAt(i) & 0xff;
+    hdrSum += c;
+    hdrHex += c.toString(16).toUpperCase().padStart(2, '0');
+  }
+  const hdrCk = (~hdrSum) & 0xff;
+  lines.push(
+    `S0${(hdrText.length + 3).toString(16).toUpperCase().padStart(2, '0')}0000${hdrHex}${hdrCk
+      .toString(16)
+      .toUpperCase()
+      .padStart(2, '0')}`
+  );
+
+  for (let offset = 0; offset < bytes.length; offset += bytesPerLine) {
+    const chunkLen = Math.min(bytesPerLine, bytes.length - offset);
+    const addr = (baseAddress + offset) >>> 0;
+    const count = addrBytes + chunkLen + 1;
+    let sum = count;
+    let addrHex = '';
+    for (let shift = (addrBytes - 1) * 8; shift >= 0; shift -= 8) {
+      const ab = (addr >>> shift) & 0xff;
+      sum += ab;
+      addrHex += ab.toString(16).toUpperCase().padStart(2, '0');
+    }
+    let dataHex = '';
+    for (let i = 0; i < chunkLen; i++) {
+      const b = bytes[offset + i];
+      sum += b;
+      dataHex += b.toString(16).toUpperCase().padStart(2, '0');
+    }
+    const cksum = (~sum) & 0xff;
+    lines.push(
+      `${recType}${count.toString(16).toUpperCase().padStart(2, '0')}${addrHex}${dataHex}${cksum
+        .toString(16)
+        .toUpperCase()
+        .padStart(2, '0')}`
+    );
+  }
+
+  // Termination record (S9 / S8 / S7)
+  const termType = useS3 ? 'S7' : useS2 ? 'S8' : 'S9';
+  const termCount = addrBytes + 1;
+  let termSum = termCount;
+  let termAddrHex = '';
+  for (let shift = (addrBytes - 1) * 8; shift >= 0; shift -= 8) {
+    const ab = (baseAddress >>> shift) & 0xff;
+    termSum += ab;
+    termAddrHex += ab.toString(16).toUpperCase().padStart(2, '0');
+  }
+  const termCk = (~termSum) & 0xff;
+  lines.push(
+    `${termType}${termCount.toString(16).toUpperCase().padStart(2, '0')}${termAddrHex}${termCk
+      .toString(16)
+      .toUpperCase()
+      .padStart(2, '0')}`
+  );
+
+  return lines.join('\r\n') + '\r\n';
+}
+
+export type SaveFormatKind =
+  | 'hex'
+  | 's19'
+  | 'bin'
+  | 'xml'
+  | 'txt'
+  | 'full_txt'
+  | 'inee_bin'
+  | 'json'
+  | 'csv'
+  | 'elf'
+  | 'pdf'
+  | 'zip'
+  | 'png'
+  | 'jpg';
+
+export interface SaveFormatSuggestion {
+  id: SaveFormatKind;
+  extension: string;
+  label: string;
+  description: string;
+  mimeType: string;
+  recommended: boolean;
+  isConverted?: boolean;
+  defaultFileName: string;
+  sizeBytes: number;
+}
+
+export interface DetectedDecryptedFileType {
+  detectedLabel: string;
+  detectedExtension: string;
+  suggestions: SaveFormatSuggestion[];
+}
+
+export function suggestDecryptedSaveFormats(
+  result: DecryptedFileResult
+): DetectedDecryptedFileType {
+  const bytes = result.binary;
+  const text = result.payloadText;
+  const base = result.baseName || 'decrypted_file';
+  const suggestions: SaveFormatSuggestion[] = [];
+  const added = new Set<SaveFormatKind>();
+
+  const pushUnique = (item: SaveFormatSuggestion) => {
+    if (!added.has(item.id)) {
+      added.add(item.id);
+      suggestions.push(item);
+    }
+  };
+
+  let detectedLabel = 'Raw Binary Data';
+  let detectedExtension = '.bin';
+
+  // 1. Inspect magic bytes for known non-text file formats first
+  const magicMatch = ((): {
+    id: SaveFormatKind;
+    ext: string;
+    label: string;
+    desc: string;
+    mime: string;
+  } | null => {
+    if (bytes.length < 4) return null;
+    if (bytes[0] === 0x7f && bytes[1] === 0x45 && bytes[2] === 0x4c && bytes[3] === 0x46) {
+      return {
+        id: 'elf',
+        ext: '.elf',
+        label: 'ELF Firmware / Executable (.elf)',
+        desc: 'Detected ELF magic header (7F 45 4C 46) in decrypted output.',
+        mime: 'application/x-elf',
+      };
+    }
+    if (bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46) {
+      return {
+        id: 'pdf',
+        ext: '.pdf',
+        label: 'PDF Document (.pdf)',
+        desc: 'Detected PDF header (%PDF) in decrypted output.',
+        mime: 'application/pdf',
+      };
+    }
+    if (bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04) {
+      return {
+        id: 'zip',
+        ext: '.zip',
+        label: 'ZIP Archive (.zip)',
+        desc: 'Detected PK/ZIP archive header (50 4B 03 04) in decrypted output.',
+        mime: 'application/zip',
+      };
+    }
+    if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+      return {
+        id: 'png',
+        ext: '.png',
+        label: 'PNG Image (.png)',
+        desc: 'Detected PNG image signature in decrypted output.',
+        mime: 'image/png',
+      };
+    }
+    if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+      return {
+        id: 'jpg',
+        ext: '.jpg',
+        label: 'JPEG Image (.jpg)',
+        desc: 'Detected JPEG image signature (FF D8 FF) in decrypted output.',
+        mime: 'image/jpeg',
+      };
+    }
+    return null;
+  })();
+
+  // 2. Check structured firmware / text formats
+  if (result.payloadFormat === 'HEX' && text) {
+    detectedLabel = 'Intel HEX Firmware';
+    detectedExtension = '.hex';
+    pushUnique({
+      id: 'hex',
+      extension: '.hex',
+      label: 'Intel HEX Firmware (.hex)',
+      description: 'Detected native Intel HEX records in decrypted firmware.',
+      mimeType: 'text/plain;charset=utf-8',
+      recommended: true,
+      defaultFileName: `${base}_decrypted.hex`,
+      sizeBytes: new TextEncoder().encode(text).length,
+    });
+    if (bytes.length > 0) {
+      pushUnique({
+        id: 'bin',
+        extension: '.bin',
+        label: 'Raw Flash Binary (.bin)',
+        description: 'Decoded raw flash image bytes extracted from the Intel HEX records.',
+        mimeType: 'application/octet-stream',
+        recommended: false,
+        isConverted: true,
+        defaultFileName: `${base}_decrypted.bin`,
+        sizeBytes: bytes.length,
+      });
+      pushUnique({
+        id: 's19',
+        extension: '.s19',
+        label: 'Motorola S-Record (.s19)',
+        description: 'Convert decoded binary image into Motorola S19/SREC format.',
+        mimeType: 'text/plain;charset=utf-8',
+        recommended: false,
+        isConverted: true,
+        defaultFileName: `${base}_decrypted.s19`,
+        sizeBytes: Math.round(bytes.length * 2.5),
+      });
+    }
+  } else if (result.payloadFormat === 'S19' && text) {
+    detectedLabel = 'Motorola S-Record Firmware';
+    detectedExtension = '.s19';
+    pushUnique({
+      id: 's19',
+      extension: '.s19',
+      label: 'Motorola S-Record (.s19)',
+      description: 'Detected native Motorola S-Record lines in decrypted firmware.',
+      mimeType: 'text/plain;charset=utf-8',
+      recommended: true,
+      defaultFileName: `${base}_decrypted.s19`,
+      sizeBytes: new TextEncoder().encode(text).length,
+    });
+    if (bytes.length > 0) {
+      pushUnique({
+        id: 'bin',
+        extension: '.bin',
+        label: 'Raw Flash Binary (.bin)',
+        description: 'Decoded raw flash image bytes extracted from S19 records.',
+        mimeType: 'application/octet-stream',
+        recommended: false,
+        isConverted: true,
+        defaultFileName: `${base}_decrypted.bin`,
+        sizeBytes: bytes.length,
+      });
+      pushUnique({
+        id: 'hex',
+        extension: '.hex',
+        label: 'Intel HEX Firmware (.hex)',
+        description: 'Convert decoded binary image into Intel HEX format.',
+        mimeType: 'text/plain;charset=utf-8',
+        recommended: false,
+        isConverted: true,
+        defaultFileName: `${base}_decrypted.hex`,
+        sizeBytes: Math.round(bytes.length * 2.4),
+      });
+    }
+  } else if (result.payloadFormat === 'XML' && text) {
+    detectedLabel = 'XML Firmware Document';
+    detectedExtension = '.xml';
+    pushUnique({
+      id: 'xml',
+      extension: '.xml',
+      label: 'XML Firmware File (.xml)',
+      description: 'Detected XML / <programData> firmware document.',
+      mimeType: 'application/xml;charset=utf-8',
+      recommended: true,
+      defaultFileName: `${base}_decrypted.xml`,
+      sizeBytes: new TextEncoder().encode(text).length,
+    });
+    if (bytes.length > 0) {
+      pushUnique({
+        id: 'bin',
+        extension: '.bin',
+        label: 'Raw Flash Binary (.bin)',
+        description: 'Extracted binary flash bytes from the XML firmware.',
+        mimeType: 'application/octet-stream',
+        recommended: false,
+        isConverted: true,
+        defaultFileName: `${base}_decrypted.bin`,
+        sizeBytes: bytes.length,
+      });
+      pushUnique({
+        id: 'hex',
+        extension: '.hex',
+        label: 'Intel HEX Firmware (.hex)',
+        description: 'Export decoded firmware bytes as Intel HEX.',
+        mimeType: 'text/plain;charset=utf-8',
+        recommended: false,
+        isConverted: true,
+        defaultFileName: `${base}_decrypted.hex`,
+        sizeBytes: Math.round(bytes.length * 2.4),
+      });
+    }
+  } else if (magicMatch) {
+    detectedLabel = magicMatch.label.replace(/\s*\([^)]+\)$/, '');
+    detectedExtension = magicMatch.ext;
+    pushUnique({
+      id: magicMatch.id,
+      extension: magicMatch.ext,
+      label: magicMatch.label,
+      description: magicMatch.desc,
+      mimeType: magicMatch.mime,
+      recommended: true,
+      defaultFileName: `${base}_decrypted${magicMatch.ext}`,
+      sizeBytes: bytes.length,
+    });
+    pushUnique({
+      id: 'bin',
+      extension: '.bin',
+      label: 'Raw Binary (.bin)',
+      description: 'Save exact decrypted raw bytes with .bin extension.',
+      mimeType: 'application/octet-stream',
+      recommended: false,
+      defaultFileName: `${base}_decrypted.bin`,
+      sizeBytes: bytes.length,
+    });
+  } else if (result.payloadFormat === 'TEXT' && text) {
+    const trimmed = text.trim();
+    const isJson =
+      (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+      (trimmed.startsWith('[') && trimmed.endsWith(']'));
+    let validJson = false;
+    if (isJson) {
+      try {
+        JSON.parse(trimmed);
+        validJson = true;
+      } catch {
+        validJson = false;
+      }
+    }
+
+    const lines = trimmed.split(/\r?\n/).filter((l) => l.trim().length > 0);
+    const looksCsv =
+      !validJson &&
+      lines.length >= 2 &&
+      lines.slice(0, 5).every((l) => l.includes(',')) &&
+      new Set(lines.slice(0, 5).map((l) => l.split(',').length)).size === 1;
+
+    const textByteLen = new TextEncoder().encode(text).length;
+
+    if (validJson) {
+      detectedLabel = 'JSON Data';
+      detectedExtension = '.json';
+      pushUnique({
+        id: 'json',
+        extension: '.json',
+        label: 'JSON File (.json)',
+        description: 'Detected valid JSON structure in decrypted text.',
+        mimeType: 'application/json;charset=utf-8',
+        recommended: true,
+        defaultFileName: `${base}_decrypted.json`,
+        sizeBytes: textByteLen,
+      });
+    } else if (looksCsv) {
+      detectedLabel = 'CSV Spreadsheet';
+      detectedExtension = '.csv';
+      pushUnique({
+        id: 'csv',
+        extension: '.csv',
+        label: 'CSV Table (.csv)',
+        description: 'Detected consistent comma-separated rows in decrypted text.',
+        mimeType: 'text/csv;charset=utf-8',
+        recommended: true,
+        defaultFileName: `${base}_decrypted.csv`,
+        sizeBytes: textByteLen,
+      });
+    } else {
+      detectedLabel = 'Plain Text';
+      detectedExtension = '.txt';
+    }
+
+    pushUnique({
+      id: 'txt',
+      extension: '.txt',
+      label: 'Plain Text (.txt)',
+      description: 'Save decrypted UTF-8 readable text.',
+      mimeType: 'text/plain;charset=utf-8',
+      recommended: !validJson && !looksCsv,
+      defaultFileName: `${base}_decrypted.txt`,
+      sizeBytes: textByteLen,
+    });
+    pushUnique({
+      id: 'bin',
+      extension: '.bin',
+      label: 'Raw Binary (.bin)',
+      description: 'Save exact raw decrypted bytes as .bin.',
+      mimeType: 'application/octet-stream',
+      recommended: false,
+      defaultFileName: `${base}_decrypted.bin`,
+      sizeBytes: bytes.length,
+    });
+  } else {
+    // Raw binary firmware or general binary
+    let isArmVector = false;
+    if (bytes.length >= 16) {
+      const sp = (bytes[0] | (bytes[1] << 8) | (bytes[2] << 16) | (bytes[3] << 24)) >>> 0;
+      const reset = (bytes[4] | (bytes[5] << 8) | (bytes[6] << 16) | (bytes[7] << 24)) >>> 0;
+      isArmVector =
+        sp >= 0x20000400 &&
+        sp <= 0x20100000 &&
+        (sp & 0x3) === 0 &&
+        ((reset >= 0x08000001 && reset <= 0x08200000) ||
+          (reset >= 0x00000041 && reset <= 0x00200000)) &&
+        (reset & 0x1) === 1;
+    }
+
+    detectedLabel = isArmVector ? 'ARM Cortex-M Firmware Binary' : 'Raw Binary Firmware';
+    detectedExtension = '.bin';
+
+    pushUnique({
+      id: 'bin',
+      extension: '.bin',
+      label: 'Raw Binary (.bin)',
+      description: isArmVector
+        ? 'Detected ARM Cortex-M firmware vector table in decrypted binary.'
+        : 'Native raw binary bytes ready for flashing or inspection.',
+      mimeType: 'application/octet-stream',
+      recommended: true,
+      defaultFileName: `${base}_decrypted.bin`,
+      sizeBytes: bytes.length,
+    });
+
+    if (bytes.length > 0 && bytes.length <= 2 * 1024 * 1024) {
+      pushUnique({
+        id: 'hex',
+        extension: '.hex',
+        label: 'Intel HEX Firmware (.hex)',
+        description: 'Convert raw binary bytes into Intel HEX format.',
+        mimeType: 'text/plain;charset=utf-8',
+        recommended: false,
+        isConverted: true,
+        defaultFileName: `${base}_decrypted.hex`,
+        sizeBytes: Math.round(bytes.length * 2.4),
+      });
+      pushUnique({
+        id: 's19',
+        extension: '.s19',
+        label: 'Motorola S-Record (.s19)',
+        description: 'Convert raw binary bytes into Motorola S19 format.',
+        mimeType: 'text/plain;charset=utf-8',
+        recommended: false,
+        isConverted: true,
+        defaultFileName: `${base}_decrypted.s19`,
+        sizeBytes: Math.round(bytes.length * 2.5),
+      });
+    }
+  }
+
+  // 3. Always include InEE EEPROM .bin when a merged .MEC package has one
+  const inEeBytes = result.parsed?.meg?.inEeBinBytes;
+  if (inEeBytes && inEeBytes.length > 0) {
+    const rawName = result.parsed?.meg?.inEeBinName || `${base}_InEE.bin`;
+    const safeInEeName = rawName.toLowerCase().endsWith('.bin') ? rawName : `${rawName}.bin`;
+    pushUnique({
+      id: 'inee_bin',
+      extension: '.bin',
+      label: 'Embedded InEE EEPROM (.bin)',
+      description: 'Extract the secondary InEE EEPROM binary embedded inside this .MEC package.',
+      mimeType: 'application/octet-stream',
+      recommended: false,
+      defaultFileName: safeInEeName,
+      sizeBytes: inEeBytes.length,
+    });
+  }
+
+  // 4. For MES Burn packages (.MEG / .MEC), also offer Full Decrypted Text (headers + CSM keys + payload)
+  if (result.parsed?.meg && result.fullDecryptedText) {
+    pushUnique({
+      id: 'full_txt',
+      extension: '.txt',
+      label: 'Full Decrypted Package (.txt)',
+      description: 'Includes MES Burn metadata headers, burn quota, CSM keys & complete payload.',
+      mimeType: 'text/plain;charset=utf-8',
+      recommended: false,
+      defaultFileName: `${base}_decrypted_full.txt`,
+      sizeBytes: new TextEncoder().encode(result.fullDecryptedText).length,
+    });
+  }
+
+  return {
+    detectedLabel,
+    detectedExtension,
+    suggestions,
+  };
+}
+
+
+
 

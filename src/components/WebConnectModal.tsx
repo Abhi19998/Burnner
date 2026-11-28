@@ -49,11 +49,7 @@ export function WebConnectModal({
 
   const isZh = lang === 'zh';
   const urls = buildWebConnectUrls(networkInfo);
-  const displayUrl = urls.primaryLanUrl ?? urls.remoteOriginUrl;
-  const showSecondaryOrigin =
-    Boolean(urls.primaryLanUrl) &&
-    Boolean(urls.remoteOriginUrl) &&
-    urls.remoteOriginUrl !== urls.primaryLanUrl;
+  const displayUrl = urls.primaryLanUrl;
 
   const copyText = async (value: string, key: string) => {
     try {
@@ -94,12 +90,12 @@ export function WebConnectModal({
             </div>
             <div className="min-w-0">
               <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 truncate">
-                {isZh ? 'Wi-Fi 网页互联 (WebConnect)' : 'Wi-Fi WebConnect (Phone ↔ PC Chrome)'}
+                {isZh ? '离线 Wi-Fi 互联 (WebConnect)' : 'Offline Wi-Fi WebConnect (Phone ↔ PC)'}
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
                 {isZh
-                  ? '手机与电脑同一 Wi-Fi 下，电脑 Chrome 输入 IP 直接连接（无需配对码）'
-                  : 'Enter the Wi-Fi IP in PC Chrome on the same network — auto-connects with no code'}
+                  ? '纯离线本地 Wi-Fi / 热点直连，不联网、不连接任何外部服务器'
+                  : '100% offline local Wi-Fi / Hotspot only — no internet, no external server'}
               </p>
             </div>
           </div>
@@ -202,12 +198,12 @@ export function WebConnectModal({
                     <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                     <div>
                       <div className="font-semibold">
-                        {isZh ? '未检测到局域网 Wi-Fi IP 地址' : 'No Wi-Fi LAN IP detected'}
+                        {isZh ? '未检测到本地离线 Wi-Fi IP 地址' : 'No Offline Wi-Fi LAN IP Detected'}
                       </div>
                       <p className="mt-0.5 text-amber-700 dark:text-amber-300/90">
                         {isZh
-                          ? '请将手机连接到与电脑相同的 Wi-Fi（或开启热点），然后点击右上角“刷新 IP”。'
-                          : 'Connect your phone to the same Wi-Fi network (or enable mobile hotspot), then tap Refresh IP.'}
+                          ? '本应用绝不连接任何外部服务器。请在手机安装 APK 后连接同一 Wi-Fi（或开启离线手机热点），再点击右上角“刷新 IP”。'
+                          : 'This app never connects to external servers. In the installed Android APK, connect to any offline Wi-Fi router or enable your phone hotspot, then tap Refresh IP.'}
                       </p>
                     </div>
                   </div>
@@ -231,22 +227,6 @@ export function WebConnectModal({
                         )}
                       </button>
                     ))}
-                  </div>
-                )}
-
-                {showSecondaryOrigin && urls.remoteOriginUrl && (
-                  <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80 text-xs">
-                    <span className="text-slate-500 dark:text-slate-400 truncate font-mono">
-                      {isZh ? '当前域名链接: ' : 'Direct URL: '}
-                      <span className="text-slate-800 dark:text-slate-200">{urls.remoteOriginUrl}</span>
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => copyText(urls.remoteOriginUrl!, 'origin')}
-                      className="text-teal-700 dark:text-teal-400 font-medium shrink-0 hover:underline cursor-pointer"
-                    >
-                      {copiedKey === 'origin' ? (isZh ? '已复制' : 'Copied') : isZh ? '复制' : 'Copy'}
-                    </button>
                   </div>
                 )}
               </div>
@@ -342,8 +322,8 @@ export function WebConnectModal({
                 <ol className="list-decimal list-inside space-y-1">
                   <li>
                     {isZh
-                      ? '手机与电脑连接同一个 Wi-Fi，保持本页 WebConnect 开启。'
-                      : 'Connect both your phone and PC to the same Wi-Fi with WebConnect ON.'}
+                      ? '手机与电脑连接同一个离线 Wi-Fi（或手机开热点，无需互联网），保持 WebConnect 开启。'
+                      : 'Connect phone and PC to the same offline Wi-Fi router or phone hotspot (no internet needed) with WebConnect ON.'}
                   </li>
                   <li>
                     {isZh

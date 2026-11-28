@@ -4,7 +4,7 @@ import { ALL_CHIPS } from './data/chips';
 import { CompatibilityView } from './components/CompatibilityView';
 import { DecryptView } from './components/DecryptView';
 import { MecMergerView } from './components/MecMergerView';
-import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
+import { PWAInstallButton } from './components/PWAInstallButton';
 import { QuickBurnView } from './components/QuickBurnView';
 import { RecordsView } from './components/RecordsView';
 import { ToastProvider, useToast } from './components/ToastProvider';
@@ -447,9 +447,6 @@ function AppShell() {
 
   return (
     <div className="min-h-dvh flex flex-col bg-[#F8FAFC] dark:bg-slate-950 text-slate-900 dark:text-slate-100">
-      {/* Offline Banner */}
-      <OfflineIndicator message={t.offlineBanner} />
-
       {/* Top Navigation Bar */}
       <header className="sticky top-0 z-30 pt-safe bg-white/95 dark:bg-slate-900/95 backdrop-blur-xs border-b border-slate-200 dark:border-slate-800">
         <div className="max-w-7xl mx-auto h-14 px-3 sm:px-6 flex items-center justify-between gap-2 sm:gap-4">

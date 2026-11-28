@@ -746,6 +746,26 @@ class HardwareTransportManager {
   }
 
   public async connectBridge(url: string, onLog: LogCallback): Promise<ConnectedDevice> {
+    try {
+      const parsed = new URL(url);
+      const h = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+      const isLocal =
+        h === 'localhost' ||
+        h === '127.0.0.1' ||
+        h === '::1' ||
+        /^192\.168\.\d{1,3}\.\d{1,3}$/.test(h) ||
+        /^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h) ||
+        /^172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}$/.test(h);
+      if (!isLocal) {
+        throw new Error(
+          'Offline LAN only: PC Bridge must use localhost (127.0.0.1) or a local Wi-Fi IP (192.168.x.x / 10.x.x.x / 172.16-31.x.x).'
+        );
+      }
+    } catch (e) {
+      throw e instanceof Error
+        ? e
+        : new Error('Invalid local PC Bridge URL (expected ws://127.0.0.1:9499 or ws://192.168.x.x:9499).');
+    }
     await this.disconnect();
     return new Promise((resolve, reject) => {
       try {
